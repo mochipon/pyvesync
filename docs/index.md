@@ -258,7 +258,7 @@ async def main():
         # With None, the credentials are saved to the file they were loaded
         # from, or to .vesync_auth in the current working directory
 
-        # Load credentials from file
+        # Loading returns False if a login overlaps the read or credentials change.
         await manager.load_credentials_from_file("/path/to/token_file")
         # Calling with no argument will load the .vesync_auth file from the current working directory and then the user's home directory.
 
@@ -377,10 +377,10 @@ dev_dict["device_status"] # Returns device status as a StrEnum
 Most exceptions are raised to the user and must be handled by the user. The custom exceptions inherit from [`VeSyncError`][pyvesync.utils.errors.VeSyncError]:
 
 - [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError] - The login failed. Unexpected errors during login are also raised as `VeSyncLoginError`. `login()` returns `True` or raises.
-- [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - A `VeSyncLoginError` raised when the username or password is incorrect. During an automatic re-login it also stops further re-logins until `login()` succeeds.
+- [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - A `VeSyncLoginError` raised when the username or password is incorrect. During re-authentication, this stops automatic logins until you log in successfully or replace the credentials.
 - [`VeSyncTwoFactorRequiredError`][pyvesync.utils.errors.VeSyncTwoFactorRequiredError] - A `VeSyncLoginError` raised when login or automatic re-login requires a second factor. Automatic re-login pauses. Complete the challenge on the same manager or call `login()` to start over.
 - [`VeSyncTwoFactorError`][pyvesync.utils.errors.VeSyncTwoFactorError] - A `VeSyncLoginError` raised when VeSync rejects a two-factor verification request or challenge token. The `.reason` attribute holds a [`TwoFactorErrorReason`][pyvesync.utils.errors.TwoFactorErrorReason], and `.code` preserves the original API error code.
-- [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The library first logs in again with the username and password and repeats the call once. The error is raised only if that login fails, the re-login limit has been reached, or the API rejects the new token too. See [Authentication](./authentication.md).
+- [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The manager retries once with renewed credentials. This error can mean that re-login failed, the retry limit was reached, or the API rejected the new token. Clearing credentials or switching accounts prevents the retry. See [Authentication](./authentication.md).
 - [`VeSyncServerError`][pyvesync.utils.errors.VeSyncServerError] - The API returned a code indicating there is a server-side error, or the request could not reach the API or timed out. During login, a rate limit or a non-200 status code is also raised as `VeSyncServerError`.
 - [`VeSyncRateLimitError`][pyvesync.utils.errors.VeSyncRateLimitError] - The API's rate limit has been exceeded.
 - [`VeSyncAPIStatusCodeError`][pyvesync.utils.errors.VeSyncAPIStatusCodeError] - The API returned a non-200 status code.

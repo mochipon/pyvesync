@@ -317,6 +317,8 @@ There are also methods for each device to return the device configuration with t
 
 The two primary authentication attributes are `manager.token` and `manager.account_id`. These are used to authenticate all API calls, in combination with other attributes. The `country_code` and `time_zone` attributes are also used in the majority of calls. `login()` sets the token, account ID and country code from the login response; `set_credentials()` and `load_credentials_from_file()` set them from saved credentials. The `time_zone` comes only from the `VeSync` constructor argument (default `America/New_York`); the library does not change it after login.
 
+When the API rejects a token, concurrent requests share one re-login. The retry uses the current region and refreshes the token, account ID, and `userCountryCode` fields present in the body or headers. The caller's dictionaries stay unchanged.
+
 ## Device Container
 
 Devices are held in the `pyvesync.device_container.DeviceContainer` class in the `manager.devices` attribute. Each `VeSync` manager creates and owns its own `DeviceContainer`. The class inherits from `MutableSet` so it contains unique objects, with the ability to add and remove devices using the `add`, `remove` and `clear` methods. However, these methods only accept device objects. To simplify removing devices, there is the `remove_by_cid(cid: str)` method.
@@ -332,10 +334,10 @@ The custom exceptions inherit from [`VeSyncError`][pyvesync.utils.errors.VeSyncE
 - [`VeSyncServerError`][pyvesync.utils.errors.VeSyncServerError] - The API returned a code indicating a server-side error, or the request could not reach the API or timed out. An aiohttp connection error or timeout is raised as `VeSyncServerError`, with the original exception as its cause.
 - [`VeSyncRateLimitError`][pyvesync.utils.errors.VeSyncRateLimitError] - The API's rate limit has been exceeded.
 - [`VeSyncAPIStatusCodeError`][pyvesync.utils.errors.VeSyncAPIStatusCodeError] - The API returned a non-200 HTTP status code.
-- [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - The API rejected the username or password.
+- [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - The API rejected the username or password. During re-authentication, this stops automatic logins until you log in successfully or replace the credentials.
 - [`VeSyncTwoFactorRequiredError`][pyvesync.utils.errors.VeSyncTwoFactorRequiredError] - Automatic re-login requires a second factor.
 - [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError] - The two-factor challenge ended or was cleared while automatic re-login was paused.
-- [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The manager first logs in again and resends the request once with the new token, so this reaches the caller only when the re-login fails, the re-login limit is reached, or the new token is rejected too. If the re-login is rejected because of the username or password, `VeSyncInvalidCredentialsError` is raised instead, and automatic re-login stops until `login()` succeeds.
+- [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The manager retries once with renewed credentials. This error can mean that re-login failed, the retry limit was reached, or the API rejected the new token. Clearing credentials or switching accounts prevents the retry. See [Authentication](../authentication.md).
 
 An `aiohttp.ClientResponseError` is re-raised unchanged. A response with any other error code is returned, not raised: device methods log it, store it in `device.last_response` and return `False`.
 

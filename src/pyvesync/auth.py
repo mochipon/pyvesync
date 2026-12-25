@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import Lock
+from typing import TYPE_CHECKING, NamedTuple
 
 import orjson
 from mashumaro.exceptions import MissingField, UnserializableDataError
@@ -42,6 +43,7 @@ from pyvesync.utils.errors import (
     VeSyncLoginError,
     VeSyncRateLimitError,
     VeSyncServerError,
+    VeSyncTokenError,
     VeSyncTwoFactorError,
     VeSyncTwoFactorRequiredError,
 )
@@ -49,6 +51,7 @@ from pyvesync.utils.helpers import Helpers
 from pyvesync.utils.logs import LibraryLogger
 
 if TYPE_CHECKING:
+    from pyvesync.utils.errors import VeSyncError
     from pyvesync.vesync import VeSync
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,15 @@ def _require_login_field(value: str | None, name: str) -> str:
         msg = f'Missing {name} in login response'
         raise VeSyncAPIResponseError(msg)
     return value
+
+
+class _Credentials(NamedTuple):
+    """One immutable snapshot shared by the event loop and file workers."""
+
+    country_code: str
+    current_region: str
+    token: str | None = None
+    account_id: str | None = None
 
 
 class VeSyncAuth:
@@ -86,14 +98,14 @@ class VeSyncAuth:
     """
 
     __slots__ = (
-        '_account_id',
         '_auth_generation',
-        '_country_code',
-        '_current_region',
+        '_credential_generation',
+        '_credentials',
+        '_last_credential_reset',
         '_new_backup_code',
         '_password',
         '_pending_2fa',
-        '_token',
+        '_token_file_lock',
         '_token_file_path',
         '_username',
         'manager',
@@ -110,20 +122,16 @@ class VeSyncAuth:
         self.manager = manager
         self._username = username
         self._password = password
-        self._token: str | None = None
-        self._account_id: str | None = None
+        country_code = country_code.upper()
+        region = 'US' if country_code in NON_EU_COUNTRY_CODES else 'EU'
+        self._credentials = _Credentials(country_code, region)
         self._auth_generation = 0
+        self._credential_generation = 0
+        self._last_credential_reset = 0
         self._pending_2fa: TwoFactorChallenge | None = None
         self._new_backup_code: str | None = None
-        self._country_code = country_code.upper()
-        self._current_region = self._country_code_to_region()
+        self._token_file_lock = Lock()
         self._token_file_path: Path | None = None
-
-    def _country_code_to_region(self) -> str:
-        """Convert country code to region string for API use."""
-        if self._country_code in NON_EU_COUNTRY_CODES:
-            return 'US'
-        return 'EU'
 
     @property
     def pending_2fa(self) -> TwoFactorChallenge | None:
@@ -143,40 +151,43 @@ class VeSyncAuth:
     @property
     def token(self) -> str:
         """Return VeSync API token."""
-        if self._token is None:
+        token = self._credentials.token
+        if token is None:
             raise AttributeError(
                 'Token not set, run VeSync.login or VeSync.set_token method'
             )
-        return self._token
+        return token
 
     @property
     def account_id(self) -> str:
         """Return VeSync account ID."""
-        if self._account_id is None:
+        account_id = self._credentials.account_id
+        if account_id is None:
             raise AttributeError(
                 'Account ID not set, run VeSync.login or VeSync.set_token method'
             )
-        return self._account_id
+        return account_id
 
     @property
     def country_code(self) -> str:
         """Return country code."""
-        return self._country_code
+        return self._credentials.country_code
 
     @country_code.setter
     def country_code(self, value: str) -> None:
         """Set country code."""
-        self._country_code = value.upper()
+        self._credentials = self._credentials._replace(country_code=value.upper())
 
     @property
     def current_region(self) -> str:
         """Return current region."""
-        return self._current_region
+        return self._credentials.current_region
 
     @property
     def is_authenticated(self) -> bool:
         """Check if user is authenticated."""
-        return self._token is not None and self._account_id is not None
+        credentials = self._credentials
+        return credentials.token is not None and credentials.account_id is not None
 
     def _reset_login_state(self, *, clear_backup_code: bool = True) -> None:
         """Invalidate earlier login attempts and discard their challenge."""
@@ -185,19 +196,37 @@ class VeSyncAuth:
         if clear_backup_code:
             self._new_backup_code = None
 
+    def _ensure_retry_allowed(
+        self, generation: int, *, cause: VeSyncError | None = None
+    ) -> None:
+        """Allow token renewal, but never retry across a clear or account switch."""
+        if generation < self._last_credential_reset:
+            raise VeSyncTokenError('Credentials changed during request') from cause
+        if not self.is_authenticated:
+            raise VeSyncTokenError('Not authenticated') from cause
+
     def _ensure_auth_generation(self, generation: int) -> None:
         """Abort an in-flight login if credentials were replaced or cleared."""
         if self._auth_generation != generation:
             msg = 'Authentication credentials changed while login was in progress'
             raise VeSyncLoginError(msg)
 
-    def _sync_manager(self, *, authenticated: bool) -> None:
-        """Synchronize the manager's login state after credential changes."""
-        # pylint: disable=protected-access
-        if authenticated:
-            self.manager._sync_authenticated()  # noqa: SLF001
-        else:
-            self.manager._clear_authenticated()  # noqa: SLF001
+    def _store_credentials(self, credentials: _Credentials) -> None:
+        """Publish all four fields together and invalidate retries across accounts."""
+        self._credential_generation += 1
+        if (
+            credentials.account_id is None
+            or credentials.account_id != self._credentials.account_id
+        ):
+            self._last_credential_reset = self._credential_generation
+        self._credentials = credentials
+
+    def _replace_credentials(self, credentials: _Credentials) -> None:
+        """Invalidate pending logins when the caller sets or clears credentials."""
+        self._reset_login_state()
+        self._store_credentials(credentials)
+        # pylint: disable-next=protected-access
+        self.manager._credentials_changed()  # noqa: SLF001
 
     def set_credentials(
         self,
@@ -216,12 +245,9 @@ class VeSyncAuth:
                 selects the API URL, so any other value raises KeyError when a
                 request is sent.
         """
-        self._token = token
-        self._account_id = account_id
-        self._country_code = country_code.upper()
-        self._current_region = region
-        self._reset_login_state()
-        self._sync_manager(authenticated=True)
+        self._replace_credentials(
+            _Credentials(country_code.upper(), region, token, account_id)
+        )
 
     async def reauthenticate(self) -> bool:
         """Re-authenticate using stored username and password.
@@ -242,12 +268,9 @@ class VeSyncAuth:
         """
         # pylint: disable=protected-access
         async with self.manager._reauth_lock:  # noqa: SLF001
-            success = await self.manager._run_login_unlocked(  # noqa: SLF001
+            return await self.manager._run_login_unlocked(  # noqa: SLF001
                 reauthenticate=True
             )
-            if success:
-                self._sync_manager(authenticated=True)
-            return success
 
     async def _reauthenticate_unlocked(self) -> bool:
         """Run re-authentication while the caller holds `manager._reauth_lock`."""
@@ -269,8 +292,13 @@ class VeSyncAuth:
         """Load credentials from token file if path is set.
 
         If no path is provided, it will try to load from the current working directory and
-        then the user's home directory.
+        then the user's home directory. Return False if a login overlaps the read
+        or the credentials change before the read finishes.
         """
+        # pylint: disable-next=protected-access
+        reauth_lock = self.manager._reauth_lock  # noqa: SLF001
+        if reauth_lock.locked():
+            return False
         locations = [Path.cwd() / '.vesync_auth', Path.home() / '.vesync_auth']
         file_path_object: Path | None = None
         if file_path is None:
@@ -283,43 +311,53 @@ class VeSyncAuth:
         if not file_path_object or not file_path_object.exists():
             logger.debug('Credentials file not found: %s', file_path_object)
             return False
-        self._token_file_path = file_path_object
+
+        def read_credentials() -> bytes:
+            with self._token_file_lock:
+                return file_path_object.read_bytes()
+
+        generations = (self._auth_generation, self._credential_generation)
         try:
-            data = await asyncio.to_thread(file_path_object.read_text, encoding='utf-8')
-            data = orjson.loads(data)
-            self._token = data['token']
-            self._account_id = data['account_id']
-            self._country_code = data['country_code'].upper()
-            self._current_region = data['current_region'].upper()
-            logger.debug('Credentials loaded from file: %s', file_path_object)
-        except (orjson.JSONDecodeError, KeyError) as exc:
+            contents = await asyncio.to_thread(read_credentials)
+            if reauth_lock.locked() or generations != (
+                self._auth_generation,
+                self._credential_generation,
+            ):
+                return False
+            data = orjson.loads(contents)
+            token = data['token']
+            account_id = data['account_id']
+            country_code = data['country_code']
+            region = data['current_region']
+        except (orjson.JSONDecodeError, KeyError, TypeError, OSError) as exc:
             logger.warning('Failed to load credentials from file: %s', exc)
             return False
-        if self._token is None or self._account_id is None:
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (token, account_id, country_code, region)
+        ):
             logger.debug('Incomplete credentials in token file')
-            self.manager.enabled = False
             return False
-        self._reset_login_state()
-        self._sync_manager(authenticated=True)
+        self.set_credentials(token, account_id, country_code, region.upper())
+        self._token_file_path = file_path_object
+        logger.debug('Credentials loaded from file: %s', file_path_object)
         return True
 
     def output_credentials_dict(self) -> dict[str, str] | None:
         """Output current credentials as a dictionary."""
-        if self._token is None or self._account_id is None:
+        credentials = self._credentials
+        if credentials.token is None or credentials.account_id is None:
             logger.debug('No credentials to output, not authenticated')
             return None
         return {
-            'token': self._token,
-            'account_id': self._account_id,
-            'country_code': self._country_code,
-            'current_region': self._current_region,
+            'token': credentials.token,
+            'account_id': credentials.account_id,
+            'country_code': credentials.country_code,
+            'current_region': credentials.current_region,
         }
 
     def output_credentials_json(self) -> str | None:
         """Output current authentication credentials as a JSON string."""
-        if not self.is_authenticated:
-            logger.debug('No credentials to output, not authenticated')
-            return None
         credentials = self.output_credentials_dict()
         if credentials is None:
             return None
@@ -347,33 +385,39 @@ class VeSyncAuth:
         if not self.is_authenticated:
             logger.debug('No credentials to save, not authenticated')
             return
-        credentials = {
-            'token': self._token,
-            'account_id': self._account_id,
-            'country_code': self._country_code,
-            'current_region': self.current_region,
-        }
+
+        def write_credentials() -> None:
+            with self._token_file_lock:
+                credentials = self.output_credentials_dict()
+                while credentials is not None:
+                    data = orjson.dumps(credentials).decode('utf-8')
+                    try:
+                        file_path_object.write_text(data, encoding='utf-8')
+                    finally:
+                        current = self.output_credentials_dict()
+                        if current is None:
+                            file_path_object.unlink(missing_ok=True)
+                    if credentials == current:
+                        logger.debug('Credentials saved to file: %s', file_path_object)
+                        return
+                    credentials = current
+
         try:
-            data = orjson.dumps(credentials).decode('utf-8')
-            await asyncio.to_thread(file_path_object.write_text, data, encoding='utf-8')
-            logger.debug('Credentials saved to file: %s', file_path_object)
+            await asyncio.to_thread(write_credentials)
         except (orjson.JSONEncodeError, OSError) as exc:
             logger.warning('Failed to save credentials to file: %s', exc)
 
     def clear_credentials(self) -> None:
         """Clear all stored credentials."""
-        self._token = None
-        self._account_id = None
-        self._reset_login_state()
-        self._sync_manager(authenticated=False)
+        self._replace_credentials(self._credentials._replace(token=None, account_id=None))
 
-        # Remove token file if it exists
-        if self._token_file_path and self._token_file_path.exists():
+        if self._token_file_path is not None:
             try:
-                self._token_file_path.unlink()
-                logger.debug('Token file deleted: %s', self._token_file_path)
+                self._token_file_path.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning('Failed to delete token file: %s', exc)
+            else:
+                logger.debug('Token file cleared: %s', self._token_file_path)
 
     async def login(self) -> bool:
         """Log into VeSync server using the username and password.
@@ -389,7 +433,11 @@ class VeSyncAuth:
             VeSyncAPIResponseError: If API response is invalid
             VeSyncServerError: If server returns an error
         """
-        return await self.manager.login()
+        # pylint: disable=protected-access
+        async with self.manager._reauth_lock:  # noqa: SLF001
+            return await self.manager._run_login_unlocked(  # noqa: SLF001
+                reauthenticate=False
+            )
 
     async def _login_unlocked(self, *, clear_backup_code: bool = True) -> bool:
         """Run password login while the caller holds `manager._reauth_lock`."""
@@ -475,10 +523,11 @@ class VeSyncAuth:
         challenge = self._require_challenge()
         if TwoFactorAuthMethod.EMAIL not in challenge.methods:
             raise VeSyncLoginError('Email verification is unavailable for this login')
+        self._auth_generation += 1
         request = RequestSendVerifyEmailCodeModel(
             email=challenge.email,
             bizToken=challenge.biz_token,
-            userCountryCode=self._country_code,
+            userCountryCode=self.country_code,
         )
         data = await self._call_account_auth(request)
         response = Helpers.model_maker(
@@ -523,24 +572,23 @@ class VeSyncAuth:
             method = challenge.methods[0]
         if method not in challenge.methods:
             raise VeSyncLoginError('Verification method unavailable for this login')
+        self._auth_generation += 1
         generation = self._auth_generation
         self._new_backup_code = None
         selected = TwoFactorAuthMethod(method)
         request = RequestAuthBy2faModel(
             bizToken=challenge.biz_token,
             mfaMethod=selected,
-            userCountryCode=self._country_code,
+            userCountryCode=self.country_code,
             emailCode=code if selected == TwoFactorAuthMethod.EMAIL else None,
             otpCode=code if selected == TwoFactorAuthMethod.OTP else None,
             backupCode=code if selected == TwoFactorAuthMethod.BACKUP_CODE else None,
         )
         auth_code = await self._get_authorization_code(request)
-        country, region = self._country_code, self._current_region
         try:
             await self._exchange_authorization_code(auth_code)
         except (ValueError, KeyError) as exc:
             self._ensure_auth_generation(generation)
-            self._country_code, self._current_region = country, region
             raise VeSyncAPIResponseError('Invalid login response format') from exc
         if had_saved_credentials:
             await self.save_credentials_to_file(self._token_file_path)
@@ -567,7 +615,8 @@ class VeSyncAuth:
             VeSyncLoginError: If the arguments are invalid or login is required.
             VeSyncInvalidCredentialsError: If re-login rejects the username or password.
             VeSyncTwoFactorRequiredError: If automatic re-login needs a second factor.
-            VeSyncTokenError: If re-login fails or VeSync rejects the new token.
+            VeSyncTokenError: If credentials are cleared, the account changes,
+                re-login fails, or VeSync rejects the new token.
             VeSyncAPIResponseError: If VeSync rejects the request or the response
                 is malformed.
             VeSyncServerError: If the server returns an error.
@@ -578,14 +627,15 @@ class VeSyncAuth:
             device_id = TERMINAL_ID
         if not isinstance(device_id, str) or not (device_id := device_id.strip()):
             raise VeSyncLoginError('Device ID must be a non-empty string')
-        if not self.is_authenticated or not self._token or not self._account_id:
+        credentials = self._credentials
+        if not credentials.token or not credentials.account_id:
             raise VeSyncLoginError('Not logged in to VeSync')
 
         status = DeviceTrustStatus.TRUSTED if trusted else DeviceTrustStatus.UNTRUSTED
         request = RequestTrustDeviceModel(
-            token=self._token,
-            accountID=self._account_id,
-            userCountryCode=self._country_code,
+            token=credentials.token,
+            accountID=credentials.account_id,
+            userCountryCode=credentials.country_code,
             deviceId=device_id,
             trustStatus=status,
         )
@@ -681,24 +731,25 @@ class VeSyncAuth:
     async def _exchange_authorization_code(
         self,
         auth_code: str,
-        region_change_token: str | None = None,
+        redirect: RespLoginTokenResultModel | None = None,
     ) -> None:
         """Exchange authorization code for access token.
 
         Args:
             auth_code: Authorization code from first auth step
-            region_change_token: Token for region change (retry scenario)
+            redirect: Cross-region response used only for this exchange.
 
         Raises:
             VeSyncLoginError: If login fails
             VeSyncAPIResponseError: If API response is invalid
         """
+        region = redirect.currentRegion if redirect else self.current_region
         request_login = RequestLoginTokenModel(
             method='loginByAuthorizeCode4Vesync',
             authorizeCode=auth_code,
-            bizToken=region_change_token,
-            userCountryCode=self._country_code,
-            regionChange='lastRegion' if region_change_token else None,
+            bizToken=redirect.bizToken if redirect else None,
+            userCountryCode=redirect.countryCode if redirect else self.country_code,
+            regionChange='lastRegion' if redirect else None,
         )
 
         generation = self._auth_generation
@@ -706,6 +757,7 @@ class VeSyncAuth:
             '/user/api/accountManage/v1/loginByAuthorizeCode4Vesync',
             'post',
             json_object=request_login,
+            region=region,
         )
         self._ensure_auth_generation(generation)
 
@@ -724,15 +776,11 @@ class VeSyncAuth:
                 # Handle cross region error by retrying with new region
                 if error_info.error_type == ErrorTypes.CROSS_REGION:
                     result = response_model.result
-                    self._country_code = result.countryCode
-                    self._current_region = result.currentRegion
                     logger.debug(
                         'Cross-region error, retrying with country: %s',
-                        self._country_code,
+                        result.countryCode,
                     )
-                    return await self._exchange_authorization_code(
-                        auth_code, region_change_token=result.bizToken
-                    )
+                    return await self._exchange_authorization_code(auth_code, result)
 
                 resp_message = resp_dict.get('msg')
                 if resp_message is not None:
@@ -746,9 +794,9 @@ class VeSyncAuth:
                 raise VeSyncLoginError(msg)
 
             result = response_model.result
-            self._token = result.token
-            self._account_id = result.accountID
-            self._country_code = result.countryCode
+            self._store_credentials(
+                _Credentials(result.countryCode, region, result.token, result.accountID)
+            )
 
         except (MissingField, UnserializableDataError) as exc:
             logger.debug('Error parsing login response: %s', exc)
@@ -758,6 +806,6 @@ class VeSyncAuth:
         """Return string representation of VeSyncAuth."""
         return (
             f'VeSyncAuth(username={self._username!r}, '
-            f'country_code={self._country_code!r}, '
+            f'country_code={self.country_code!r}, '
             f'authenticated={self.is_authenticated})'
         )

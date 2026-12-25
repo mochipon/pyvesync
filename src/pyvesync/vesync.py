@@ -284,8 +284,9 @@ class VeSync:  # pylint: disable=function-redefined
                 directory and then the user's home directory.
 
         Returns:
-            bool: True if credentials were loaded successfully, False if the file was
-                not found, could not be parsed or the credentials were incomplete.
+            bool: True if credentials were loaded successfully. False if a login
+                overlaps the read, credentials change during the read, or the file
+                is missing, unreadable or incomplete.
         """
         return await self.auth.load_credentials_from_file(filename)
 
@@ -421,20 +422,20 @@ class VeSync:  # pylint: disable=function-redefined
         """
         async with self._reauth_lock:
             self.enabled = False
-            success = await self._run_login_unlocked(reauthenticate=False)
-            if success:
-                self._sync_authenticated()
-            return success
+            return await self._run_login_unlocked(reauthenticate=False)
 
-    async def _run_login_unlocked(self, *, reauthenticate: bool) -> bool:
+    async def _run_login_unlocked(
+        self, *, reauthenticate: bool, automatic: bool = False
+    ) -> bool:
         """Keep polling in sync with password login while holding the re-login lock."""
         if self._reauth_stop_reason == ErrorTypes.TWO_FACTOR_REQUIRED:
             self._reauth_stop_reason = None
         try:
             # pylint: disable=protected-access
             if reauthenticate:
-                return await self._auth._reauthenticate_unlocked()  # noqa: SLF001
-            return await self._auth._login_unlocked()  # noqa: SLF001
+                await self._auth._reauthenticate_unlocked()  # noqa: SLF001
+            else:
+                await self._auth._login_unlocked()  # noqa: SLF001
         except VeSyncTwoFactorRequiredError:
             self.enabled = False
             self._reauth_stop_reason = ErrorTypes.TWO_FACTOR_REQUIRED
@@ -444,6 +445,9 @@ class VeSync:  # pylint: disable=function-redefined
             if reauthenticate:
                 self._reauth_stop_reason = ErrorTypes.AUTHENTICATION
             raise
+        if not automatic:
+            self._sync_authenticated()
+        return True
 
     async def send_2fa_email_code(self) -> str | None:
         """Request an email code and return the verified address if provided.
@@ -510,7 +514,8 @@ class VeSync:  # pylint: disable=function-redefined
             VeSyncLoginError: If the arguments are invalid or login is required.
             VeSyncInvalidCredentialsError: If re-login rejects the username or password.
             VeSyncTwoFactorRequiredError: If automatic re-login needs a second factor.
-            VeSyncTokenError: If re-login fails or VeSync rejects the new token.
+            VeSyncTokenError: If credentials are cleared, the account changes,
+                re-login fails, or VeSync rejects the new token.
             VeSyncAPIResponseError: If VeSync rejects the request or the response
                 is malformed.
             VeSyncServerError: If the server returns an error.
@@ -518,16 +523,14 @@ class VeSync:  # pylint: disable=function-redefined
         return await self._auth.set_device_trust(trusted, device_id=device_id)
 
     def _sync_authenticated(self) -> None:
-        """Mark the manager logged in and resume automatic re-login."""
-        self.enabled = True
-        if self._reauth_stop_reason == ErrorTypes.TWO_FACTOR_REQUIRED:
-            self._api_attempts = 0
-            self._reauth_limit_logged = False
-        self._reauth_stop_reason = None
+        """Reset the automatic login limit after a successful explicit login."""
+        self._api_attempts = 0
+        self._reauth_limit_logged = False
+        self._credentials_changed()
 
-    def _clear_authenticated(self) -> None:
-        """Clear login state when stored credentials are removed."""
-        self.enabled = False
+    def _credentials_changed(self) -> None:
+        """Resume polling with supplied credentials, or stop it after a clear."""
+        self.enabled = self.auth.is_authenticated
         self._reauth_stop_reason = None
 
     async def update(self) -> None:
@@ -609,7 +612,7 @@ class VeSync:  # pylint: disable=function-redefined
             return
         logger.debug('Session not closed, exiting context manager')
 
-    async def _reauthenticate(self, rejected_token: str) -> None:
+    async def _reauthenticate(self, rejected_token: str, initial_cred_gen: int) -> None:
         """Log in again after the API rejected `rejected_token`.
 
         One re-login runs at a time, and requests that wait for it share its
@@ -625,19 +628,21 @@ class VeSync:  # pylint: disable=function-redefined
 
         Args:
             rejected_token (str): The token the rejected request was sent with.
+            initial_cred_gen (int): Credential generation when the request was sent.
 
         Raises:
-            VeSyncTokenError: If the re-login limit for the window is reached, or
-                the login failed for a reason other than the credentials. When
-                this request ran the login, the login error is the cause.
+            VeSyncTokenError: If credentials are cleared, the account changes,
+                the re-login limit is reached, or login fails for another reason.
+                When this request ran the login, the login error is the cause.
             VeSyncInvalidCredentialsError: If the username or password was
                 rejected, now or by an earlier re-login.
             VeSyncTwoFactorRequiredError: If the caller must verify a second factor.
         """
         runs_before_wait = self._reauth_runs
+        # pylint: disable=protected-access
         async with self._reauth_lock:
-            # A failed login keeps the old token, so a new token means success.
-            if self.auth.is_authenticated and self.auth.token != rejected_token:
+            self.auth._ensure_retry_allowed(initial_cred_gen)  # noqa: SLF001
+            if self.auth.token != rejected_token:
                 logger.debug('Token already renewed by another request')
                 return
             self._raise_if_reauth_stopped()
@@ -667,18 +672,21 @@ class VeSync:  # pylint: disable=function-redefined
             self._api_attempts += 1
             self._reauth_succeeded = False
             try:
-                await self._run_login_unlocked(reauthenticate=True)
+                await self._run_login_unlocked(reauthenticate=True, automatic=True)
             except (VeSyncInvalidCredentialsError, VeSyncTwoFactorRequiredError) as exc:
-                if isinstance(exc, VeSyncTwoFactorRequiredError):
-                    reason = 'Two-factor authentication required'
-                else:
-                    reason = 'Username or password rejected'
+                reason = (
+                    'Two-factor authentication required'
+                    if isinstance(exc, VeSyncTwoFactorRequiredError)
+                    else 'Username or password rejected'
+                )
                 logger.error('%s. Automatic re-login stopped', reason)  # noqa: TRY400
                 raise
             except VeSyncError as exc:
-                logger.info('Re-login failed: %s', exc)
-                msg = 'Re-authentication failed'
-                raise VeSyncTokenError(msg) from exc
+                self.auth._ensure_retry_allowed(initial_cred_gen, cause=exc)  # noqa: SLF001
+                if self.auth.token == rejected_token:
+                    logger.info('Re-login failed: %s', exc)
+                    msg = 'Re-authentication failed'
+                    raise VeSyncTokenError(msg) from exc
             finally:
                 self._reauth_runs += 1
             self._reauth_succeeded = True
@@ -709,13 +717,18 @@ class VeSync:  # pylint: disable=function-redefined
             raise VeSyncInvalidCredentialsError(msg)
 
     def _with_current_token(self, request_part: dict | None) -> dict | None:
-        """Return a copy of a request body or headers with the current token."""
+        """Refresh credentials in a copy of the request body or headers."""
         if request_part is None:
             return None
-        return {
-            key: self.auth.token if key in API_TOKEN_KEYS else value
-            for key, value in request_part.items()
-        }
+        updated = request_part.copy()
+        for key in updated:
+            if key in API_TOKEN_KEYS:
+                updated[key] = self.auth.token
+            elif key.lower() == 'accountid':
+                updated[key] = self.auth.account_id
+            elif key == 'userCountryCode':
+                updated[key] = self.auth.country_code
+        return updated
 
     @staticmethod
     def _request_token(body: dict | None, headers: dict | None) -> str | None:
@@ -734,6 +747,8 @@ class VeSync:  # pylint: disable=function-redefined
         json_object: dict | None | DataClassORJSONMixin = None,
         headers: dict | None = None,
         device: VeSyncBaseDevice | None = None,
+        *,
+        region: str | None = None,
     ) -> tuple[dict | None, int]:
         """Make API calls by passing endpoint, header and body.
 
@@ -749,6 +764,7 @@ class VeSync:  # pylint: disable=function-redefined
             headers (dict | None): Headers to send with request.
             device (VeSyncBaseDevice | None): Not used. Accepted for
                 compatibility with existing callers.
+            region: Override the host for a cross-region login exchange.
 
         Returns:
             tuple[dict | None, int]: Response and status code. Attempts to parse
@@ -759,8 +775,8 @@ class VeSync:  # pylint: disable=function-redefined
             VeSyncRateLimitError: If API returns a rate limit error.
             VeSyncServerError: If API returns a server error, or the request
                 fails to connect or times out.
-            VeSyncTokenError: If API rejects the token and logging in again
-                doesn't fix it (see the note below).
+            VeSyncTokenError: If the request belongs to another account, or
+                the API rejects the token and logging in again doesn't fix it.
             VeSyncInvalidCredentialsError: If API rejects the username or
                 password, including during an automatic re-login.
             VeSyncTwoFactorRequiredError: If automatic re-login needs a second factor.
@@ -769,8 +785,9 @@ class VeSync:  # pylint: disable=function-redefined
         Note:
             If the API rejects the token a request was sent with, the manager
             logs in again and resends the request once with the new token.
-            Requests without a token, such as the login requests, are not
-            retried.
+            A replacement token for the same account can satisfy the retry.
+            Requests without a token are never retried. Clearing credentials
+            or switching accounts also prevents a retry.
 
             Future releases will require the `json_object` argument to be a dataclass,
             instead of dictionary.
@@ -783,13 +800,26 @@ class VeSync:  # pylint: disable=function-redefined
             req_dict = json_object
         else:
             req_dict = None
+        token = self._request_token(req_dict, headers)
+        if token is not None and self.auth.is_authenticated:
+            account_id = self.auth.account_id
+            if any(
+                key.lower() == 'accountid' and value != account_id
+                for part in (req_dict, headers)
+                if part
+                for key, value in part.items()
+            ):
+                raise VeSyncTokenError('Request belongs to a different account')
+        # pylint: disable=protected-access
+        initial_cred_gen = self.auth._credential_generation  # noqa: SLF001
         try:
-            return await self._send_api_request(api, method, req_dict, headers)
+            return await self._send_api_request(api, method, req_dict, headers, region)
         except VeSyncTokenError:
-            rejected_token = self._request_token(req_dict, headers)
-            if rejected_token is None:
+            if token is None:
                 raise
-            await self._reauthenticate(rejected_token)
+            self.auth._ensure_retry_allowed(initial_cred_gen)  # noqa: SLF001
+            await self._reauthenticate(token, initial_cred_gen)
+        self.auth._ensure_retry_allowed(initial_cred_gen)  # noqa: SLF001
         # The retries that followed the same login share the run and token.
         relogin = (self._reauth_runs, self.auth.token)
         try:
@@ -815,6 +845,7 @@ class VeSync:  # pylint: disable=function-redefined
         method: str,
         req_dict: dict | None,
         headers: dict | None,
+        region: str | None = None,
     ) -> tuple[dict | None, int]:
         """Send one request and process the response, without retrying."""
         if self.session is None:
@@ -823,7 +854,7 @@ class VeSync:  # pylint: disable=function-redefined
         try:
             async with self.session.request(
                 method,
-                url=self._api_base_url_for_current_region() + api,
+                url=self._api_base_url(region) + api,
                 json=req_dict,
                 headers=headers,
                 raise_for_status=False,
@@ -872,8 +903,8 @@ class VeSync:  # pylint: disable=function-redefined
 
         return resp_dict, status_code
 
-    def _api_base_url_for_current_region(self) -> str:
-        """Retrieve the API base url for the current region.
+    def _api_base_url(self, region: str | None) -> str:
+        """Retrieve the API base URL for the exchange or current region.
 
         The URL comes from `REGION_API_MAP`, which has two regions, `US` and
         `EU`. The region starts as `US` for the countries in
@@ -881,7 +912,7 @@ class VeSync:  # pylint: disable=function-redefined
         other country; a cross-region login switches it to the region the API
         returns. A region not in the map raises KeyError.
         """
-        return REGION_API_MAP[self.current_region]
+        return REGION_API_MAP[self.current_region if region is None else region]
 
     def _update_fw_version(self, info_list: list[FirmwareDeviceItemModel]) -> bool:
         """Update device firmware versions from API response."""

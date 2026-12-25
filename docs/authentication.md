@@ -4,9 +4,19 @@ The VeSync Authentication Module provides a clean separation of authentication l
 
 ## Usage
 
-Username and password must still be provided when instantiating the `VeSync` class, but a token can be loaded instead of logging in. Loading a token does not validate it. If an API call is rejected because the token is invalid or expired, the library automatically re-authenticates with the username and password and repeats the call once with the new token. Calls that are rejected at the same time share a single re-authentication. If the credentials were loaded from a file, the new token is written back to that file. If the repeated call is rejected as well, or the library has already re-authenticated `MAX_API_REAUTH_RETRIES` (3) times within `REAUTH_WINDOW_SECONDS` (5 minutes), a [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] is raised; re-authentication is allowed again once that window has passed. If a re-authentication fails for another reason, such as a timeout or a server error, the call raises a `VeSyncTokenError` whose cause is the login error. The current token is kept and the next rejected call tries again.
+Pass your username and password to `VeSync` even if you load a saved token. Loading a token does not validate it. If the API rejects a token, the manager logs in again and retries the call once. Concurrent calls share one login. If you loaded credentials from a file, the manager writes the renewed token back to that file.
 
-A rejected username or password raises a [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError], a subclass of [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError]. If that happens during an automatic re-authentication, the library stops re-authenticating and sets `enabled` to `False`. Later rejected calls raise `VeSyncInvalidCredentialsError` without contacting the login API until `login()` succeeds with valid credentials. `update()` raises it too, and `update_all_devices()` raises it after updating the other devices. Ask for new credentials only on `VeSyncInvalidCredentialsError`. A [two-factor challenge](#two-factor-authentication) requires a verification code.
+If you supply a new token for the same account while a request is in progress, the retry uses that token. If you clear credentials or switch accounts, the rejected request raises [`VeSyncTokenError`][pyvesync.utils.errors.VeSyncTokenError] without a retry. This also applies to `set_device_trust()`.
+
+If you call `async_call_api()` while signed in, the account ID in a token-bearing request must match the current account. Otherwise, the manager raises `VeSyncTokenError` before sending the request. A request sent while signed out cannot retry under a later login.
+
+A second rejection raises `VeSyncTokenError`. If a timeout or server error interrupts re-login, the manager keeps the current token and raises `VeSyncTokenError` with the login error as its cause.
+
+The manager allows up to `MAX_API_REAUTH_RETRIES` (3) automatic login attempts in `REAUTH_WINDOW_SECONDS` (5 minutes). Further rejections raise `VeSyncTokenError` until the window expires. A successful `login()`, `manager.auth.reauthenticate()`, or `complete_2fa_login()` resets the count. Setting or loading credentials keeps the current count.
+
+A rejected username or password raises a [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError], a subclass of [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError]. If this happens during re-authentication, the manager stops automatic logins and sets `enabled` to `False`. Later rejected calls raise the same error without contacting the login API. To resume automatic logins, log in successfully or replace the credentials. Clearing credentials also resets this state. A password rejection during an explicit `login()` leaves automatic login available.
+
+While automatic login is stopped for invalid credentials, `update()` raises `VeSyncInvalidCredentialsError` and `update_all_devices()` raises it after updating the other devices. Ask for new credentials only on `VeSyncInvalidCredentialsError`. A [two-factor challenge](#two-factor-authentication) requires a verification code.
 
 Each re-authentication problem is logged once, not once per request. Each failed re-authentication attempt is logged at `INFO`. The final failures are logged at `ERROR`: reaching the re-authentication limit (once per window), rejected credentials stopping re-authentication, and the API rejecting the new token. `update_all_devices()` logs these errors only at debug level.
 
@@ -95,11 +105,13 @@ If `set_device_trust()` fails after login, check `manager.enabled` before you re
 
 ### Loading authentication data
 
-The authentication data can be provided to arguments of the `set_credentials()` or `load_credentials_from_file()` methods of the instantiated `VeSync` object.
+Use `manager.set_credentials()` to supply `token`, `account_id`, `country_code`, and `region`. The country code uses ISO 3166 Alpha-2. Pass the API region in uppercase, either `"US"` or `"EU"`.
 
-The credentials needed are: `token`, `account_id`, `country_code`, and `region`. `country_code` is the account's country in ISO 3166 Alpha-2 format. `region` is the API region, `"US"` or `"EU"`; `set_credentials()` uses it as given, so it must be uppercase. When loading from a file, the keys are `token`, `account_id`, `country_code`, and `current_region`. If no file path is passed to `load_credentials_from_file()`, `.vesync_auth` is read from the current working directory, then from the user's home directory. `load_credentials_from_file()` returns `False` if the file is not found, cannot be parsed, or the credentials in it are incomplete.
+Use `manager.load_credentials_from_file()` to read `token`, `account_id`, `country_code`, and `current_region` from a JSON file. Each value must be a nonblank string. Without a path, the manager looks for `.vesync_auth` in the current working directory, then in your home directory.
 
-Either method sets `manager.enabled`, so `update()` and the device methods use the token without calling `login()`.
+The method returns `False` if the file is missing, unreadable, malformed, or incomplete. It also returns `False` if credentials change or you start a login, request a 2FA email code, or verify a code during the read. A failed load leaves the current credentials and save path unchanged.
+
+On success, either method sets `manager.enabled` to `True`, so `update()` and the device methods use the token without calling `login()`.
 
 ```python
 import asyncio
@@ -124,9 +136,11 @@ asyncio.run(main())
 
 ### Credential Storage
 
-Credentials can be saved to a file or output as a json string. `manager.save_credentials()` takes a file path. With `None`, it saves to the file the credentials were loaded from, or to `.vesync_auth` in the current working directory if none was loaded. `manager.auth.save_credentials_to_file()` does the same, and its path argument is optional. Nothing is saved until the manager has a token and account ID.
+Pass a path to `manager.save_credentials()` or `manager.auth.save_credentials_to_file()`. With `None`, the manager uses the file it loaded or, if you never loaded one, `.vesync_auth` in the current working directory. You can omit the path with `manager.auth.save_credentials_to_file()`.
 
-The credentials file is a json file that has the keys `token`, `account_id`, `country_code`, and `current_region`.
+The manager saves only when it has a token and account ID. Each manager runs one file read or write at a time. If credentials change during a save, the file receives the latest credentials. Clearing credentials during a write removes the file. A failed login leaves a pending save valid.
+
+The JSON file contains `token`, `account_id`, `country_code`, and `current_region`.
 
 ```python
 import asyncio

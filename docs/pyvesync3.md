@@ -161,7 +161,7 @@ Custom Exceptions that any API call can raise:
 - [VeSyncServerError][pyvesync.utils.errors.VeSyncServerError] - The API returned a code indicating there is a server-side error, or the request could not reach the API or timed out.
 - [VeSyncRateLimitError][pyvesync.utils.errors.VeSyncRateLimitError] - The API's rate limit has been exceeded.
 - [VeSyncAPIStatusCodeError][pyvesync.utils.errors.VeSyncAPIStatusCodeError] - The API returned a non-200 status code.
-- [VeSyncTokenError][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The library first logs in again with the username and password and repeats the call once. The error is raised only if that login fails, the re-login limit has been reached, or the API rejects the new token too. See [Authentication](./authentication.md).
+- [VeSyncTokenError][pyvesync.utils.errors.VeSyncTokenError] - The API rejected the token. The manager retries once with renewed credentials. This error can mean that re-login failed, the retry limit was reached, or the API rejected the new token. Clearing credentials or switching accounts prevents the retry. See [Authentication](./authentication.md).
 - [VeSyncInvalidCredentialsError][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - The API rejected the username or password.
 - [VeSyncTwoFactorRequiredError][pyvesync.utils.errors.VeSyncTwoFactorRequiredError] - Automatic re-login requires a second factor.
 - [VeSyncLoginError][pyvesync.utils.errors.VeSyncLoginError] - The two-factor challenge ended or was cleared while automatic re-login was paused.
@@ -169,7 +169,7 @@ Custom Exceptions that any API call can raise:
 `login()` returns `True` or raises an exception. The following exceptions can occur during login or two-factor authentication.
 
 - [VeSyncLoginError][pyvesync.utils.errors.VeSyncLoginError] - The login failed. Unexpected errors during login are also raised as `VeSyncLoginError`. `send_2fa_email_code()` and `complete_2fa_login()` propagate `VeSyncRateLimitError` and `VeSyncAPIStatusCodeError` directly.
-- [VeSyncInvalidCredentialsError][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - A `VeSyncLoginError` raised when the username or password is incorrect. During an automatic re-login it also stops further re-logins until `login()` succeeds.
+- [VeSyncInvalidCredentialsError][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - A `VeSyncLoginError` raised when the username or password is incorrect. During re-authentication, this stops automatic logins until you log in successfully or replace the credentials.
 - [VeSyncTwoFactorRequiredError][pyvesync.utils.errors.VeSyncTwoFactorRequiredError] - A `VeSyncLoginError` raised when login or automatic re-login requires a second factor. Automatic re-login pauses. Complete the challenge on the same manager or call `login()` to start over.
 - [VeSyncTwoFactorError][pyvesync.utils.errors.VeSyncTwoFactorError] - A `VeSyncLoginError` raised when VeSync rejects a two-factor verification request or challenge token. The `.reason` attribute holds a [`TwoFactorErrorReason`][pyvesync.utils.errors.TwoFactorErrorReason], and `.code` preserves the original API error code.
 - [VeSyncServerError][pyvesync.utils.errors.VeSyncServerError] - The API returned a server error, or could not be reached. `login()` also raises it for a non-200 status code or a rate limit.

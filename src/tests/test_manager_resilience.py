@@ -169,7 +169,7 @@ class TestManagerResilience(TestBase):
         assert self.manager.in_process is False
 
     def test_get_devices_logged_out_clears_in_process(self):
-        self.manager.auth._token = None
+        self.manager.auth.clear_credentials()
         assert self.run_in_loop(self.manager.get_devices) is False
         assert self.manager.in_process is False
         self.mock_api.assert_not_called()

@@ -34,10 +34,13 @@ class TestApiFunc:
         self.loop = asyncio.new_event_loop()
         self.mock = MagicMock()
         self.manager = VeSync(API_DEFAULTS['EMAIL'], API_DEFAULTS['PASSWORD'])
-        self.manager.enabled = True
         self.manager.redact = False
-        self.manager.auth._token = TestDefaults.token
-        self.manager.auth._account_id = TestDefaults.account_id
+        self.manager.set_credentials(
+            TestDefaults.token,
+            TestDefaults.account_id,
+            TestDefaults.country_code,
+            TestDefaults.region,
+        )
         yield
         self.mock.stop()
         self.loop.close()
@@ -86,9 +89,12 @@ class TestBase:
         self.manager = VeSync(TestDefaults.email, TestDefaults.password)
         self.manager.redact = False
         self.manager.time_zone = TestDefaults.time_zone
-        self.manager.enabled = True
-        self.manager.auth._token = TestDefaults.token
-        self.manager.auth._account_id = TestDefaults.account_id
+        self.manager.set_credentials(
+            TestDefaults.token,
+            TestDefaults.account_id,
+            TestDefaults.country_code,
+            TestDefaults.region,
+        )
         yield
         self.mock_api_call.stop()
 

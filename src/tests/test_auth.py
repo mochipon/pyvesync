@@ -12,7 +12,10 @@ requests that were sent, so the real `async_call_api()` runs in between.
 import asyncio
 import copy
 import logging
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import orjson
@@ -55,7 +58,7 @@ from pyvesync.utils.errors import (
 )
 
 import call_json
-from aiohttp_mocker import AiohttpMockSession
+from aiohttp_mocker import AiohttpClientMockResponse, AiohttpMockSession
 from base_test_cases import TestApiFunc
 from defaults import TestDefaults
 
@@ -98,6 +101,16 @@ def response(body: dict | None, status: int = 200) -> AiohttpMockSession:
         status=status,
         response=b'' if body is None else orjson.dumps(body),
     )
+
+
+@asynccontextmanager
+async def delayed_rejection(
+    event: asyncio.Event,
+) -> AsyncIterator[AiohttpClientMockResponse]:
+    """Hold the token rejection until the test releases it."""
+    await event.wait()
+    async with response(TOKEN_ERROR) as rejected:
+        yield rejected
 
 
 def login_success(token: str = NEW_TOKEN) -> dict:
@@ -312,11 +325,244 @@ class TestCredentialFile(AuthTestCase):
         assert self.run_in_loop(auth.load_credentials_from_file, file_path) is False
         assert auth.is_authenticated is False
 
+    def test_load_lowercase_region(self, tmp_path: Path) -> None:
+        """A lowercase region in a token file selects the correct API host."""
+        path = tmp_path / '.vesync_auth'
+        data = self.manager.output_credentials_dict()
+        data['current_region'] = 'us'
+        path.write_bytes(orjson.dumps(data))
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.auth.current_region == 'US'
+
+    @pytest.mark.parametrize(
+        'field', ['token', 'account_id', 'country_code', 'current_region']
+    )
+    @pytest.mark.parametrize('value', ['', '  ', 123])
+    def test_load_invalid_field(self, tmp_path: Path, field: str, value: object) -> None:
+        """Only nonblank strings may replace the current credentials."""
+        path = tmp_path / '.vesync_auth'
+        original = self.manager.output_credentials_dict()
+        path.write_bytes(orjson.dumps({**original, field: value}))
+        assert not self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.output_credentials_dict() == original
+        assert not self.manager.auth.credentials_saved
+
+    def test_clear_during_load(self, tmp_path: Path) -> None:
+        """A read that finishes after clear cannot restore credentials or polling."""
+        path = tmp_path / '.vesync_auth'
+        auth = self.manager.auth
+        self.run_in_loop(auth.save_credentials_to_file, path)
+
+        async def clear_after_read(func, *args, **kwargs):
+            result = func(*args, **kwargs)
+            auth.clear_credentials()
+            return result
+
+        with patch('asyncio.to_thread', clear_after_read):
+            assert not self.run_in_loop(auth.load_credentials_from_file, path)
+        assert not auth.is_authenticated
+        assert not auth.credentials_saved
+        assert not self.manager.enabled
+
+    def test_slow_save_cannot_overwrite_replacement(self, tmp_path: Path) -> None:
+        """A save in progress when credentials change cannot win over a new save."""
+        path = tmp_path / '.vesync_auth'
+        auth = self.manager.auth
+        started = Event()
+        replaced = Event()
+        write_text = Path.write_text
+
+        def delayed_write(file, data, **kwargs):
+            if orjson.loads(data)['token'] == OLD_TOKEN:
+                started.set()
+                # An unserialized second save can finish before this one.
+                replaced.wait(timeout=0.5)
+            return write_text(file, data, **kwargs)
+
+        async def save_twice():
+            first = asyncio.create_task(auth.save_credentials_to_file(path))
+            assert await asyncio.to_thread(started.wait, 5)
+            auth.clear_credentials()
+            assert await asyncio.to_thread(auth.output_credentials_dict) is None
+            self.manager.set_credentials(NEW_TOKEN, 'replacement', 'DE', 'EU')
+            await auth.save_credentials_to_file(path)
+            replaced.set()
+            await first
+
+        with patch.object(Path, 'write_text', delayed_write):
+            self.run_in_loop(save_twice)
+        assert orjson.loads(path.read_bytes()) == self.manager.output_credentials_dict()
+
+    @contextmanager
+    def pending_save(self, path: Path) -> Iterator[None]:
+        """Pause a save inside the file write until the test changes credentials."""
+        started = Event()
+        resume = Event()
+        write_text = Path.write_text
+
+        def delayed_write(file, data, **kwargs):
+            started.set()
+            assert resume.wait(timeout=5)
+            return write_text(file, data, **kwargs)
+
+        with patch.object(Path, 'write_text', delayed_write):
+            save = self.loop.create_task(self.manager.save_credentials(path))
+            try:
+                assert self.run_in_loop(asyncio.to_thread, started.wait, 5)
+                yield
+            finally:
+                resume.set()
+                self.loop.run_until_complete(save)
+
+    def test_failed_login_during_save_preserves_file(self, tmp_path: Path) -> None:
+        """A failed login leaves the credentials being written valid."""
+        path = tmp_path / '.vesync_auth'
+        self.session.request.side_effect = ClientConnectionError('Cannot connect')
+        with self.pending_save(path), pytest.raises(VeSyncServerError):
+            self.run_in_loop(self.manager.login)
+        assert orjson.loads(path.read_bytes())['token'] == OLD_TOKEN
+
+    def test_login_during_save(self, tmp_path: Path) -> None:
+        """The same save must persist the newly issued token."""
+        path = tmp_path / '.vesync_auth'
+        self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+        with self.pending_save(path):
+            self.run_in_loop(self.manager.login)
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
+    def test_set_credentials_during_save(self, tmp_path: Path) -> None:
+        """All fields of the replacement credentials reach disk together."""
+        path = tmp_path / '.vesync_auth'
+        with self.pending_save(path):
+            self.manager.set_credentials(NEW_TOKEN, 'replacement', 'DE', 'EU')
+        assert orjson.loads(path.read_bytes()) == {
+            'token': NEW_TOKEN,
+            'account_id': 'replacement',
+            'country_code': 'DE',
+            'current_region': 'EU',
+        }
+
+    def test_save_during_credential_replacement(self, tmp_path: Path) -> None:
+        """A worker cannot save the old account with the new account's region."""
+        path = tmp_path / '.vesync_auth'
+        auth = self.manager.auth
+        original = auth.output_credentials_dict()
+        reset = auth._reset_login_state
+
+        def save_during_reset() -> None:
+            reset()
+            self.run_in_loop(auth.save_credentials_to_file, path)
+
+        with patch.object(
+            type(auth), '_reset_login_state', side_effect=save_during_reset
+        ):
+            auth.set_credentials(NEW_TOKEN, 'replacement', 'DE', 'EU')
+
+        saved = orjson.loads(path.read_bytes())
+        assert saved in (original, auth.output_credentials_dict())
+
+    def test_save_during_region_redirect(self, tmp_path: Path) -> None:
+        """A redirect only changes the saved region when the exchange succeeds."""
+        path = tmp_path / '.vesync_auth'
+        original = self.manager.output_credentials_dict()
+
+        @asynccontextmanager
+        async def redirected_exchange() -> AsyncIterator[AiohttpClientMockResponse]:
+            await self.manager.save_credentials(path)
+            async with response(login_success()) as accepted:
+                yield accepted
+
+        self.session.request.side_effect = [
+            response(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS),
+            response(cross_region()),
+            redirected_exchange(),
+        ]
+        assert self.run_in_loop(self.manager.login)
+        assert orjson.loads(path.read_bytes()) == original
+        assert self.requests[-1]['host'] == EU_HOST
+        assert self.manager.current_region == 'EU'
+
+    def test_login_before_queued_save(self, tmp_path: Path) -> None:
+        """A login that finishes before the worker starts supplies the saved token."""
+        path = tmp_path / '.vesync_auth'
+        self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def login_before_write(func, *args, **kwargs):
+            with patch('asyncio.to_thread', to_thread):
+                await self.manager.login()
+                return await to_thread(func, *args, **kwargs)
+
+        with patch('asyncio.to_thread', login_before_write):
+            self.run_in_loop(self.manager.save_credentials, path)
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
+    def test_login_during_load(self, tmp_path: Path) -> None:
+        """A completed login takes precedence over a stale file read."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def login_after_read(func, *args, **kwargs):
+            contents = await to_thread(func, *args, **kwargs)
+            await self.manager.login()
+            return contents
+
+        with patch('asyncio.to_thread', login_after_read):
+            assert not self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.token == NEW_TOKEN
+        assert not self.manager.auth.credentials_saved
+
+    def test_load_during_reauthentication(self, tmp_path: Path) -> None:
+        """A load cannot replace a renewed token while it is being saved."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def load_before_write(func, *args, **kwargs):
+            with patch('asyncio.to_thread', to_thread):
+                assert not await self.manager.load_credentials_from_file(path)
+            return await to_thread(func, *args, **kwargs)
+
+        with patch('asyncio.to_thread', load_before_write):
+            assert self.run_in_loop(self.manager.auth.reauthenticate)
+        assert self.manager.token == NEW_TOKEN
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
     def test_save_without_credentials_writes_nothing(self, tmp_path):
         """Nothing is written before login."""
         file_path = tmp_path / '.vesync_auth'
         self.run_in_loop(VeSync('user', 'pass').auth.save_credentials_to_file, file_path)
         assert not file_path.exists()
+
+    def test_clear_before_queued_save(self, tmp_path: Path) -> None:
+        """A queued save must not touch its destination after credentials change."""
+        path = tmp_path / 'existing'
+        path.write_text('unchanged', encoding='utf-8')
+        auth = self.manager.auth
+
+        async def clear_before_write(func, *args, **kwargs):
+            auth.clear_credentials()
+            return func(*args, **kwargs)
+
+        with patch('asyncio.to_thread', clear_before_write):
+            self.run_in_loop(auth.save_credentials_to_file, path)
+        assert path.read_text(encoding='utf-8') == 'unchanged'
+
+    def test_clear_already_deleted_file(self, tmp_path: Path) -> None:
+        """Losing a race to delete the token file is not a warning."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        path.unlink()
+
+        self.manager.auth.clear_credentials()
+
+        assert self.problems() == []
+        assert self.manager.output_credentials_dict() is None
 
     def test_clear_credentials_deletes_the_file(self, tmp_path):
         """credentials_saved follows the file, and clearing deletes it."""
@@ -498,6 +744,54 @@ class TestLogin(AuthTestCase):
             self.run_in_loop(self.manager.login)
         assert isinstance(exc_info.value.__cause__, cause)
         assert len(self.requests) == len(responses)
+
+    def test_auth_login_failure_keeps_manager_enabled(self) -> None:
+        """A network error during auth.login() leaves the current session active."""
+        self.session.request.side_effect = ClientConnectionError('Cannot connect')
+        with pytest.raises(VeSyncServerError):
+            self.run_in_loop(self.manager.auth.login)
+        assert self.manager.enabled
+        assert self.manager.token == OLD_TOKEN
+
+    def test_explicit_password_rejection_allows_automatic_login(self) -> None:
+        """An explicit login failure does not stop a later automatic login."""
+        self.respond(
+            call_json.response_body(-11201000, 'wrong password'),
+            TOKEN_ERROR,
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            login_success(),
+            SUCCESS,
+        )
+        with pytest.raises(VeSyncInvalidCredentialsError):
+            self.run_in_loop(self.manager.login)
+        resp, _ = self.run_in_loop(
+            self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+        )
+        assert resp == SUCCESS
+        assert self.manager.enabled
+        assert self.manager.token == NEW_TOKEN
+
+    @pytest.mark.parametrize('step', [AUTH_PATH, LOGIN_PATH])
+    def test_replace_credentials_during_login(self, step: str) -> None:
+        """An old login cannot change the account or token after a replacement."""
+        responses = iter([
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            login_success('stale-token'),
+        ])
+
+        def serve(*_args, **kwargs):
+            if kwargs['url'].endswith(step):
+                self.manager.set_credentials(NEW_TOKEN, 'replacement', 'JP', 'US')
+            return response(next(responses))
+
+        self.session.request.side_effect = serve
+        with pytest.raises(VeSyncLoginError, match='credentials changed'):
+            self.run_in_loop(self.manager.login)
+        assert self.paths()[-1] == step
+        assert self.manager.token == NEW_TOKEN
+        assert self.manager.account_id == 'replacement'
+        assert self.manager.country_code == 'JP'
+        assert self.manager.enabled
 
     def test_login_in_wrong_region_moves_to_the_account_region(self):
         """An EU account logging in as US repeats the exchange on the EU host."""
@@ -994,6 +1288,175 @@ class TestTwoFactorLogin(AuthTestCase):
         self.run_in_loop(self.manager.update)
         assert self.paths()[-2:] == [DEVICES_PATH, DEVICE_PATH]
 
+    @pytest.mark.parametrize(
+        'contents',
+        [
+            'not json',
+            '{"token":"partial"}',
+            '{"token":"partial","account_id":null,"country_code":"CA","current_region":"US"}',
+        ],
+        ids=['invalid json', 'missing keys', 'null account'],
+    )
+    def test_failed_load_does_not_redirect_save(
+        self, tmp_path: Path, contents: str
+    ) -> None:
+        """A failed load leaves the current credentials and save destination alone."""
+        self.start_challenge()
+        bad_path = tmp_path / 'bad'
+        bad_path.write_text(contents, encoding='utf-8')
+        assert not self.run_in_loop(self.manager.load_credentials_from_file, bad_path)
+        assert self.manager.token == OLD_TOKEN
+        assert not self.manager.auth.credentials_saved
+        self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        assert self.run_in_loop(self.manager.complete_2fa_login, '123456')
+        assert bad_path.read_text(encoding='utf-8') == contents
+
+    def test_delayed_load_after_2fa(self, tmp_path: Path) -> None:
+        """A read started before verification cannot restore the old token."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        self.start_challenge()
+        self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def complete_after_read(func, *args, **kwargs):
+            data = await to_thread(func, *args, **kwargs)
+            with patch('asyncio.to_thread', to_thread):
+                assert await self.manager.complete_2fa_login('123456')
+            return data
+
+        with patch('asyncio.to_thread', complete_after_read):
+            assert not self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.token == NEW_TOKEN
+
+    def test_delayed_load_after_email_code(self, tmp_path: Path) -> None:
+        """A read started before sending the code cannot cancel the challenge."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        challenge = self.start_challenge().challenge
+        self.respond(LOGIN_RESPONSES.EMAIL_CODE_SENT)
+        to_thread = asyncio.to_thread
+
+        async def send_after_read(func: Callable[[], bytes]) -> bytes:
+            data = await to_thread(func)
+            await self.manager.send_2fa_email_code()
+            return data
+
+        with patch('asyncio.to_thread', send_after_read):
+            assert not self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.auth.pending_2fa is challenge
+        assert not self.manager.enabled
+
+    def test_delayed_load_after_rejected_2fa(self, tmp_path: Path) -> None:
+        """A stale read cannot cancel a challenge after a rejected code."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        challenge = self.start_challenge().challenge
+        self.respond(call_json.response_body(-11231000, ''))
+        to_thread = asyncio.to_thread
+
+        async def verify_after_read(func, *args, **kwargs):
+            data = await to_thread(func, *args, **kwargs)
+            with pytest.raises(VeSyncTwoFactorError):
+                await self.manager.complete_2fa_login('012345', 'otp')
+            return data
+
+        with patch('asyncio.to_thread', verify_after_read):
+            assert not self.run_in_loop(self.manager.load_credentials_from_file, path)
+        assert self.manager.auth.pending_2fa is challenge
+        assert not self.manager.enabled
+
+    def test_load_during_2fa_save(self, tmp_path: Path) -> None:
+        """A load during the 2FA save cannot restore the old token."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        self.start_challenge()
+        self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def load_before_write(func, *args, **kwargs):
+            assert self.manager.token == NEW_TOKEN
+            assert orjson.loads(path.read_bytes())['token'] == OLD_TOKEN
+            with patch('asyncio.to_thread', to_thread):
+                assert await self.manager.load_credentials_from_file(path) is False
+            assert self.manager.token == NEW_TOKEN
+            return await to_thread(func, *args, **kwargs)
+
+        with patch('asyncio.to_thread', load_before_write):
+            assert self.run_in_loop(self.manager.complete_2fa_login, '123456')
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
+    def test_2fa_recreates_credentials_removed_during_verification(
+        self, tmp_path: Path
+    ) -> None:
+        """A stale write can remove the old file without preventing the new save."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        self.start_challenge()
+        assert self.manager.auth.credentials_saved
+
+        def serve(*_args: object, url: str, **_kwargs: object) -> AiohttpMockSession:
+            if url.endswith(VERIFY_PATH):
+                path.unlink()
+                return response(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS)
+            assert url.endswith(LOGIN_PATH)
+            return response(login_success())
+
+        self.session.request.side_effect = serve
+        assert self.run_in_loop(self.manager.complete_2fa_login, '123456')
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
+    def test_queued_save_after_2fa(self, tmp_path: Path) -> None:
+        """A queued write cannot replace the token persisted during verification."""
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        self.start_challenge()
+        self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        to_thread = asyncio.to_thread
+
+        async def complete_before_write(func, *args, **kwargs):
+            with patch('asyncio.to_thread', to_thread):
+                assert await self.manager.complete_2fa_login('123456')
+            assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+            return await to_thread(func, *args, **kwargs)
+
+        with patch('asyncio.to_thread', complete_before_write):
+            self.run_in_loop(self.manager.save_credentials, path)
+        assert orjson.loads(path.read_bytes())['token'] == NEW_TOKEN
+
+    @pytest.mark.parametrize('second_factor', [True, False])
+    def test_clear_during_token_write(self, tmp_path: Path, second_factor: bool) -> None:
+        """A write that starts after clear must not restore a file or enable polling."""
+        auth = self.manager.auth
+        path = tmp_path / '.vesync_auth'
+        self.run_in_loop(self.manager.save_credentials, path)
+        assert self.run_in_loop(self.manager.load_credentials_from_file, path)
+        if second_factor:
+            self.start_challenge()
+            self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        else:
+            self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+
+        write_text = Path.write_text
+
+        def clear_then_write(file, *args, **kwargs):
+            auth.clear_credentials()
+            return write_text(file, *args, **kwargs)
+
+        with patch.object(Path, 'write_text', clear_then_write), pytest.raises(
+            VeSyncLoginError, match='credentials changed'
+        ):
+            if second_factor:
+                self.run_in_loop(self.manager.complete_2fa_login, '123456')
+            else:
+                self.run_in_loop(auth.reauthenticate)
+        assert not path.exists()
+        assert not auth.is_authenticated
+        assert not self.manager.enabled
+
     @pytest.mark.parametrize('automatic', [True, False])
     @pytest.mark.parametrize('rejected_path', [AUTH_PATH, LOGIN_PATH])
     def test_stale_bad_password(self, automatic: bool, rejected_path: str) -> None:
@@ -1152,6 +1615,152 @@ class TestDeviceTrust(AuthTestCase):
         with pytest.raises(VeSyncLoginError):
             self.run_in_loop(self.manager.set_device_trust, trusted, device_id=device_id)
         assert self.requests == []
+
+    @pytest.mark.parametrize('replace', [False, True], ids=['clear', 'switch'])
+    def test_credentials_change_during_trust(self, replace: bool) -> None:
+        """A late token rejection cannot restore a login or target another account."""
+
+        def serve(*_args, **_kwargs):
+            if replace:
+                self.manager.set_credentials(NEW_TOKEN, 'replacement', 'JP', 'US')
+            else:
+                self.manager.auth.clear_credentials()
+            return response(TOKEN_ERROR)
+
+        self.session.request.side_effect = serve
+        with pytest.raises(VeSyncTokenError, match='Credentials changed during request'):
+            self.run_in_loop(self.manager.set_device_trust)
+        assert self.paths() == [TRUST_PATH]
+        assert self.manager.enabled is replace
+        assert self.manager.auth.is_authenticated is replace
+        if replace:
+            assert self.manager.token == NEW_TOKEN
+            assert self.manager.account_id == 'replacement'
+
+    @pytest.mark.parametrize('replace', [False, True], ids=['clear', 'switch'])
+    def test_credentials_change_while_trust_waits_for_login(self, replace: bool) -> None:
+        """A queued re-login must respect credential changes made while it waits."""
+        self.respond(TOKEN_ERROR, LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS)
+
+        async def change_while_waiting() -> None:
+            async with self.manager._reauth_lock:
+                trust = asyncio.create_task(self.manager.set_device_trust())
+                await asyncio.sleep(0)
+                assert self.paths() == [TRUST_PATH]
+                if replace:
+                    self.manager.set_credentials(NEW_TOKEN, 'replacement', 'JP', 'US')
+                else:
+                    self.manager.auth.clear_credentials()
+            with pytest.raises(VeSyncTokenError):
+                await trust
+
+        self.run_in_loop(change_while_waiting)
+        assert self.paths() == [TRUST_PATH]
+        assert self.manager.enabled is replace
+
+    def test_queued_trust_requests_share_login(self) -> None:
+        """Requests already waiting when a re-login starts can share its result."""
+        self.respond(
+            TOKEN_ERROR,
+            TOKEN_ERROR,
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            login_success(),
+            LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS,
+            LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS,
+        )
+
+        async def submit_both() -> list[bool]:
+            async with self.manager._reauth_lock:
+                requests = asyncio.gather(
+                    self.manager.set_device_trust(), self.manager.set_device_trust()
+                )
+                await asyncio.sleep(0)
+                assert self.paths() == [TRUST_PATH, TRUST_PATH]
+            return await requests
+
+        assert self.run_in_loop(submit_both) == [True, True]
+        assert self.paths().count(LOGIN_PATH) == 1
+
+    def test_delayed_trust_rejection_reuses_renewed_token(self) -> None:
+        """A late rejection reuses the token renewed by another request."""
+        renewed = asyncio.Event()
+
+        self.session.request.side_effect = [
+            delayed_rejection(renewed),
+            response(TOKEN_ERROR),
+            response(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS),
+            response(login_success()),
+            response(LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS),
+            response(LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS),
+        ]
+
+        async def renew() -> bool:
+            result = await self.manager.set_device_trust()
+            renewed.set()
+            return result
+
+        async def submit_both() -> list[bool]:
+            return await asyncio.gather(self.manager.set_device_trust(), renew())
+
+        assert self.run_in_loop(submit_both) == [True, True]
+        assert self.paths() == [
+            TRUST_PATH, TRUST_PATH, AUTH_PATH, LOGIN_PATH, TRUST_PATH, TRUST_PATH
+        ]
+        assert [
+            r['json']['token'] for r in self.requests if r['path'] == TRUST_PATH
+        ] == [OLD_TOKEN, OLD_TOKEN, NEW_TOKEN, NEW_TOKEN]
+
+    @pytest.mark.parametrize('explicit_login', [False, True], ids=['automatic', 'explicit'])
+    def test_trust_not_retried_after_account_switch(self, explicit_login: bool) -> None:
+        """A login for a different account must not replay a trust revocation."""
+        self.manager.set_credentials(OLD_TOKEN, 'other-account', 'US', 'US')
+        release = asyncio.Event()
+
+        self.session.request.side_effect = [
+            delayed_rejection(release),
+            response(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS),
+            response(login_success()),
+            response(LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS),
+        ]
+
+        async def revoke_trust() -> None:
+            trust = asyncio.create_task(self.manager.set_device_trust(False))
+            if explicit_login:
+                await asyncio.sleep(0)
+                assert self.paths() == [TRUST_PATH]
+                assert await self.manager.login()
+            release.set()
+            with pytest.raises(VeSyncTokenError):
+                await trust
+
+        self.run_in_loop(revoke_trust)
+        assert self.paths() == [TRUST_PATH, AUTH_PATH, LOGIN_PATH]
+        assert self.requests[0]['json']['accountID'] == 'other-account'
+        assert self.manager.account_id == TestDefaults.account_id
+        assert self.manager.token == NEW_TOKEN
+
+    def test_cross_region_trust_retry(self) -> None:
+        """A retry uses the new region and country for the same account."""
+        login = login_success()
+        login['result'].update(countryCode='DE', currentRegion='EU')
+        self.respond(
+            TOKEN_ERROR,
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            cross_region(),
+            login,
+            LOGIN_RESPONSES.TRUST_DEVICE_SUCCESS,
+        )
+        assert self.run_in_loop(self.manager.set_device_trust, False, device_id='dev-1')
+        assert self.paths() == [TRUST_PATH, AUTH_PATH, LOGIN_PATH, LOGIN_PATH, TRUST_PATH]
+        first, retry = self.requests[0], self.requests[-1]
+        assert first['json']['userCountryCode'] == 'US'
+        assert first['json']['accountID'] == TestDefaults.account_id
+        assert retry['host'] == EU_HOST
+        assert retry['json'] == {
+            **first['json'],
+            'token': NEW_TOKEN,
+            'userCountryCode': 'DE',
+        }
 
     @pytest.mark.parametrize(
         ('body', 'error'),
@@ -1382,6 +1991,158 @@ class TestRejectedToken(AuthTestCase):
         assert self.paths() == [DEVICE_PATH, DEVICE_PATH, AUTH_PATH]
         assert len(self.problems()) == 1
 
+    def test_clear_then_restore_same_account_during_request(self) -> None:
+        """A clear stops the request even if the same account signs in again."""
+
+        def serve(*_args: object, **_kwargs: object) -> AiohttpMockSession:
+            self.manager.auth.clear_credentials()
+            self.manager.set_credentials(NEW_TOKEN, TestDefaults.account_id, 'US', 'US')
+            return response(TOKEN_ERROR)
+
+        self.session.request.side_effect = serve
+        with pytest.raises(VeSyncTokenError, match='Credentials changed during request'):
+            self.run_in_loop(self.manager.set_device_trust)
+        assert self.paths() == [TRUST_PATH]
+        assert self.manager.token == NEW_TOKEN
+
+    def test_login_during_signed_out_request(self) -> None:
+        """A caller-supplied token cannot be retried under a subsequent login."""
+        self.manager.auth.clear_credentials()
+        logged_in = asyncio.Event()
+        self.session.request.side_effect = [
+            delayed_rejection(logged_in),
+            response(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS),
+            response(login_success()),
+            response(SUCCESS),
+        ]
+
+        async def login_during_request() -> None:
+            request = asyncio.create_task(
+                self.manager.async_call_api(DEVICE_PATH, 'post', device_body())
+            )
+            await asyncio.sleep(0)
+            assert self.paths() == [DEVICE_PATH]
+            assert await self.manager.login()
+            logged_in.set()
+            with pytest.raises(VeSyncTokenError):
+                await request
+
+        self.run_in_loop(login_during_request)
+        assert self.paths() == [DEVICE_PATH, AUTH_PATH, LOGIN_PATH]
+        assert self.manager.token == NEW_TOKEN
+
+    @pytest.mark.parametrize(
+        ('body', 'headers'),
+        [
+            pytest.param(device_body(), None, id='body'),
+            pytest.param(
+                None, {'accountid': TestDefaults.account_id, 'tk': OLD_TOKEN},
+                id='legacy headers',
+            ),
+        ],
+    )
+    def test_request_built_before_account_switch(
+        self, body: dict | None, headers: dict | None
+    ) -> None:
+        """A request built for another account cannot be sent or retried."""
+        self.manager.set_credentials(NEW_TOKEN, 'replacement', 'DE', 'EU')
+        self.respond(TOKEN_ERROR, SUCCESS)
+        with pytest.raises(VeSyncTokenError):
+            self.run_in_loop(
+                self.manager.async_call_api, DEVICE_PATH, 'post', body, headers
+            )
+        assert self.paths() == []
+
+    def test_rejected_token_without_login(self) -> None:
+        """A caller-supplied token must not start a login on a signed-out manager."""
+        self.manager.auth.clear_credentials()
+        self.respond(TOKEN_ERROR)
+        with pytest.raises(VeSyncTokenError, match='Not authenticated'):
+            self.run_in_loop(
+                self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+            )
+        assert self.paths() == [DEVICE_PATH]
+        assert not self.manager.enabled
+
+    @pytest.mark.parametrize('replace', [False, True], ids=['clear', 'switch'])
+    def test_credentials_change_during_request(self, replace: bool) -> None:
+        """A late rejection cannot restart login or retry under another account."""
+
+        def serve(*_args, **_kwargs):
+            if replace:
+                self.manager.set_credentials(NEW_TOKEN, 'replacement', 'JP', 'US')
+            else:
+                self.manager.auth.clear_credentials()
+            return response(TOKEN_ERROR)
+
+        self.session.request.side_effect = serve
+        with pytest.raises(VeSyncTokenError, match='Credentials changed during request'):
+            self.run_in_loop(
+                self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+            )
+        assert self.paths() == [DEVICE_PATH]
+        assert self.manager.enabled is replace
+        assert self.manager.auth.is_authenticated is replace
+
+    @pytest.mark.parametrize('replace', [False, True], ids=['clear', 'switch'])
+    def test_credentials_change_while_waiting_for_login(self, replace: bool) -> None:
+        """A queued re-login must respect credential changes made while it waits."""
+        self.respond(TOKEN_ERROR, SUCCESS)
+
+        async def change_while_waiting() -> None:
+            async with self.manager._reauth_lock:
+                request = asyncio.create_task(
+                    self.manager.async_call_api(DEVICE_PATH, 'post', device_body())
+                )
+                await asyncio.sleep(0)
+                assert self.paths() == [DEVICE_PATH]
+                if replace:
+                    self.manager.set_credentials(NEW_TOKEN, 'replacement', 'JP', 'US')
+                else:
+                    self.manager.auth.clear_credentials()
+            with pytest.raises(
+                VeSyncTokenError, match='Credentials changed during request'
+            ):
+                await request
+
+        self.run_in_loop(change_while_waiting)
+        assert self.paths() == [DEVICE_PATH]
+        assert self.manager.enabled is replace
+
+    @pytest.mark.parametrize(
+        ('replace_at', 'paths'),
+        [
+            pytest.param(DEVICE_PATH, [DEVICE_PATH, DEVICE_PATH], id='request'),
+            pytest.param(AUTH_PATH, [DEVICE_PATH, AUTH_PATH, DEVICE_PATH], id='login'),
+        ],
+    )
+    def test_same_account_replacement_during_request(
+        self, replace_at: str, paths: list[str]
+    ) -> None:
+        """A new token for the same account can satisfy an in-flight request."""
+        body = {**device_body(), 'userCountryCode': 'US'}
+
+        def serve(*_args, **kwargs):
+            if kwargs['json'].get('token') == NEW_TOKEN:
+                return response(SUCCESS)
+            if kwargs['url'].endswith(replace_at):
+                self.manager.set_credentials(
+                    NEW_TOKEN, TestDefaults.account_id, 'DE', 'EU'
+                )
+            if kwargs['url'].endswith(AUTH_PATH):
+                return response(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS)
+            return response(TOKEN_ERROR)
+
+        self.session.request.side_effect = serve
+        resp, _ = self.run_in_loop(self.manager.async_call_api, DEVICE_PATH, 'post', body)
+        assert resp == SUCCESS
+        assert self.paths() == paths
+        assert self.requests[-1]['host'] == EU_HOST
+        assert self.requests[-1]['json'] == {
+            **body, 'token': NEW_TOKEN, 'userCountryCode': 'DE',
+        }
+        assert body == {**device_body(), 'userCountryCode': 'US'}
+
     def test_retry_sends_the_new_token(self):
         """A rejected device-list request is resent with the new token."""
         self.respond(
@@ -1433,11 +2194,12 @@ class TestRejectedToken(AuthTestCase):
         assert self.paths().count(LOGIN_PATH) == 2
         assert self.mock_api.call_count == 1  # one ClientSession for every request
 
-    def test_retry_keeps_method_and_headers(self):
-        """A rejected GET is resent as a GET with its headers and the new `tk`."""
+    @pytest.mark.parametrize('account_key', ['accountID', 'accountId', 'accountid'])
+    def test_retry_keeps_method_and_headers(self, account_key: str) -> None:
+        """A rejected GET keeps its headers and refreshes the legacy token."""
         headers = {
             'accept-language': 'en',
-            'accountId': TestDefaults.account_id,
+            account_key: TestDefaults.account_id,
             'tk': OLD_TOKEN,
             'tz': 'America/New_York',
         }
@@ -1456,6 +2218,7 @@ class TestRejectedToken(AuthTestCase):
         retry = self.requests[3]
         assert retry['method'] == 'get'
         assert retry['headers'] == {**headers, 'tk': NEW_TOKEN}
+        assert headers[account_key] == TestDefaults.account_id
         assert headers['tk'] == OLD_TOKEN  # the caller's dict is not changed
 
     def test_rejected_retry_raises_without_another_login(self):
@@ -1537,6 +2300,37 @@ class TestRejectedToken(AuthTestCase):
         assert self.requests[-1]['json']['token'] == 'tk_login'
         assert self.paths().count(LOGIN_PATH) == 2
         assert len(self.problems()) == 2
+
+    @pytest.mark.parametrize('method', ['login', 'reauthenticate'])
+    def test_set_credentials_preserves_relogin_limit(self, method: str) -> None:
+        """Only a successful explicit login can lift the cap within the window."""
+        self.respond(*[TOKEN_ERROR, None] * MAX_API_REAUTH_RETRIES, TOKEN_ERROR)
+        for _ in range(MAX_API_REAUTH_RETRIES):
+            with pytest.raises(VeSyncTokenError, match='Re-authentication failed'):
+                self.run_in_loop(
+                    self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+                )
+            self.manager.set_credentials(OLD_TOKEN, TestDefaults.account_id, 'US', 'US')
+        with pytest.raises(VeSyncTokenError, match='Re-login limit reached'):
+            self.run_in_loop(
+                self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+            )
+        assert self.paths().count(AUTH_PATH) == MAX_API_REAUTH_RETRIES
+
+        self.respond(
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            login_success(),
+            TOKEN_ERROR,
+            LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
+            login_success('renewed'),
+            SUCCESS,
+        )
+        assert self.run_in_loop(getattr(self.manager.auth, method))
+        resp, _ = self.run_in_loop(
+            self.manager.async_call_api, DEVICE_PATH, 'post', device_body(NEW_TOKEN)
+        )
+        assert resp == SUCCESS
+        assert self.manager.token == 'renewed'
 
     def test_relogins_are_capped_per_window(self):
         """After the cap, calls raise without logging in, until the window passes.
@@ -1694,6 +2488,21 @@ class TestRejectedToken(AuthTestCase):
         assert resp == SUCCESS
         assert self.paths().count(AUTH_PATH) == 3
         assert self.manager.enabled is True
+
+    def test_transient_login_failure_after_password_rejection(self) -> None:
+        """A malformed response on retry cannot lift a password rejection."""
+        self.respond(
+            TOKEN_ERROR, call_json.response_body(-11201000, 'wrong password'), None
+        )
+        with pytest.raises(VeSyncInvalidCredentialsError):
+            self.run_in_loop(
+                self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+            )
+        with pytest.raises(VeSyncAPIResponseError):
+            self.run_in_loop(self.manager.login)
+        with pytest.raises(VeSyncInvalidCredentialsError):
+            self.run_in_loop(self.manager.update)
+        assert self.paths() == [DEVICE_PATH, AUTH_PATH, AUTH_PATH]
 
     def test_login_and_relogin_do_not_overlap(self):
         """A request rejected during login() retries with its token.
@@ -1854,16 +2663,19 @@ class TestRejectedToken(AuthTestCase):
 
     def test_relogin_across_regions_retries_on_the_new_host(self):
         """If the login moves the account to EU, the retry goes to the EU host."""
+        body = {**device_body(), 'userCountryCode': 'US'}
+        login = login_success()
+        login['result'].update(countryCode='DE', currentRegion='EU')
         self.respond(
             TOKEN_ERROR,
             LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
             cross_region(),
-            login_success(),
+            login,
             SUCCESS,
         )
 
         resp, _ = self.run_in_loop(
-            self.manager.async_call_api, DEVICE_PATH, 'post', device_body()
+            self.manager.async_call_api, DEVICE_PATH, 'post', body
         )
 
         assert resp == SUCCESS
@@ -1874,5 +2686,10 @@ class TestRejectedToken(AuthTestCase):
             (EU_HOST, LOGIN_PATH),
             (EU_HOST, DEVICE_PATH),
         ]
-        assert self.requests[4]['json']['token'] == NEW_TOKEN
+        assert self.requests[4]['json'] == {
+            **body,
+            'token': NEW_TOKEN,
+            'userCountryCode': 'DE',
+        }
+        assert body == {**device_body(), 'userCountryCode': 'US'}
         assert self.manager.auth.current_region == 'EU'
