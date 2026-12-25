@@ -1,11 +1,16 @@
 """Unit tests for ErrorCodes.get_error_info() and Helpers.parse_error_code()."""
 
+import copy
+import pickle
+
 import pytest
 
 from pyvesync.utils.errors import (
     ErrorCodes,
     ErrorTypes,
     TwoFactorErrorReason,
+    VeSyncInvalidCredentialsError,
+    VeSyncLoginError,
     VeSyncTwoFactorError,
     raise_api_errors,
 )
@@ -92,6 +97,35 @@ def test_known_code_matches_on_thousand():
     assert info.name == 'BYPASS_LEFT_ZONE_COOKING'
     assert info.code == 11910123
     assert info.message.endswith(' - busy')
+
+
+def test_login_error_optional_code() -> None:
+    """The API code stays separate from the message when copied or serialized."""
+    assert VeSyncLoginError('Login failed').code is None
+    error = VeSyncLoginError('Login failed', code=-11265129)
+    for exc in (error, copy.copy(error), pickle.loads(pickle.dumps(error))):
+        assert exc.code == -11265129
+        assert exc.args == ('Login failed',)
+        assert str(exc) == 'Login failed'
+
+
+@pytest.mark.parametrize('code', [-11201000, -11201022, -11202000])
+def test_invalid_credentials_preserve_code(code: int) -> None:
+    """Credential errors retain the exact code, including any suffix."""
+    with pytest.raises(VeSyncInvalidCredentialsError) as exc:
+        raise_api_errors(ErrorCodes.get_error_info(code))
+    assert exc.value.code == code
+
+
+@pytest.mark.parametrize('code', [-11265000, -11265129])
+def test_expired_login_authorization_code(code: int) -> None:
+    """The login handler receives the original code, including its suffix."""
+    info = ErrorCodes.get_error_info(code)
+    assert info.code == code
+    assert info.name == 'LOGIN_AUTH_CODE_EXPIRED'
+    assert info.error_type == ErrorTypes.REQUEST_ERROR
+    assert info.message == 'Login authorization code expired'
+    raise_api_errors(info)
 
 
 @pytest.mark.parametrize(

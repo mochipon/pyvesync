@@ -343,10 +343,10 @@ An `aiohttp.ClientResponseError` is re-raised unchanged. A response with any oth
 
 Login exceptions:
 
-- [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError] - The login failed. `login()` returns `True` or raises; it does not return `False`.
+- [`VeSyncLoginError`][pyvesync.utils.errors.VeSyncLoginError] - The login failed. The `.code` attribute holds the original numeric API error code, or `None` if unavailable. `login()` returns `True` on success and raises an exception on failure.
 - [`VeSyncInvalidCredentialsError`][pyvesync.utils.errors.VeSyncInvalidCredentialsError] - A subclass of `VeSyncLoginError`, raised when the username or password is incorrect.
 - [`VeSyncTwoFactorRequiredError`][pyvesync.utils.errors.VeSyncTwoFactorRequiredError] - A `VeSyncLoginError` raised when login or automatic re-login requires a second factor. Automatic re-login pauses. Complete the challenge on the same manager or call `login()` to start over.
-- [`VeSyncTwoFactorError`][pyvesync.utils.errors.VeSyncTwoFactorError] - A `VeSyncLoginError` raised when VeSync rejects a two-factor verification request or challenge token. The `.reason` attribute holds a [`TwoFactorErrorReason`][pyvesync.utils.errors.TwoFactorErrorReason], and `.code` preserves the original API error code.
+- [`VeSyncTwoFactorError`][pyvesync.utils.errors.VeSyncTwoFactorError] - A `VeSyncLoginError` raised when VeSync rejects a two-factor verification request or challenge token. The `.reason` attribute holds a [`TwoFactorErrorReason`][pyvesync.utils.errors.TwoFactorErrorReason].
 
 `update_all_devices()`, which `update()` calls, logs errors for individual devices and continues with the others. If automatic re-login stops, it waits for all device updates to finish before raising the login error. It raises `VeSyncInvalidCredentialsError` for rejected credentials, `VeSyncTwoFactorRequiredError` for a pending challenge, or `VeSyncLoginError` if the challenge ended or was cleared.
 
