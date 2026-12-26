@@ -473,7 +473,7 @@ class VeSync:  # pylint: disable=function-redefined
 
         Args:
             code: Verification code as a string, including any leading zeros.
-                Spaces in an authenticator or email code are removed.
+                Spaces are removed.
             method: One of the challenge methods. Defaults to the first one.
 
         Returns:

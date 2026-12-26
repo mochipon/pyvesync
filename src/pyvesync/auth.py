@@ -506,8 +506,8 @@ class VeSyncAuth:
         """Verify a second factor and exchange the authorization code for a token.
 
         Args:
-            code: Verification code, including any leading zeros. Spaces in an
-                authenticator or email code are removed.
+            code: Verification code, including any leading zeros. Spaces
+                are removed.
             method: An offered method. Defaults to the first one VeSync returned.
 
         Returns:
@@ -540,9 +540,8 @@ class VeSyncAuth:
         generation = self._auth_generation
         self._new_backup_code = None
         selected = TwoFactorAuthMethod(method)
-        if selected in (TwoFactorAuthMethod.OTP, TwoFactorAuthMethod.EMAIL):
-            # Authenticator apps show the code in groups, such as `123 456`.
-            code = ''.join(code.split())
+        # The app only takes digits, but codes can be shown in groups (`123 456`).
+        code = ''.join(code.split())
         request = RequestAuthBy2faModel(
             bizToken=challenge.biz_token,
             mfaMethod=selected,

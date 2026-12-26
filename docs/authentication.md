@@ -65,7 +65,7 @@ Choose a method from `exc.methods`. For `method`, pass a `TwoFactorAuthMethod` m
 - `TwoFactorAuthMethod.EMAIL` or `'email'`
 - `TwoFactorAuthMethod.BACKUP_CODE` or `'backupCode'`
 
-Spaces inside an authenticator or email code, such as `123 456`, are removed. A backup code is only trimmed at the ends.
+Spaces in a code, such as `123 456`, are removed.
 
 If you omit `method`, pyvesync uses the first method in `exc.methods`. Request an email code only for `'email'`. A successful request can return `None`.
 
@@ -87,9 +87,9 @@ Completing a challenge leaves device trust unchanged. After `complete_2fa_login(
 await manager.set_device_trust(True)
 ```
 
-Trust belongs to `TERMINAL_ID`, which is built from the machine's MAC address and hostname. It survives a restart, but if either one changes, for example in a recreated container, VeSync can ask for a second factor again.
+Trust belongs to `TERMINAL_ID`, which is built from the machine's MAC address and hostname. It survives a restart, but if either one changes, for example in a recreated container, VeSync can ask for a second factor again. According to the VeSync app, a trusted device is also removed after 30 days of inactivity.
 
-To revoke trust, call `await manager.set_device_trust(False)`. By default, `set_device_trust()` uses this terminal's `pyvesync.const.TERMINAL_ID`. To change trust for another login device, pass its ID as the `device_id` keyword argument.
+To revoke trust, call `await manager.set_device_trust(False)`. The VeSync app warns that removing a trusted device logs it out, so revoking trust for this terminal can end the current session. The next login then needs a second factor. By default, `set_device_trust()` uses this terminal's `pyvesync.const.TERMINAL_ID`. To change trust for another login device, pass its ID as the `device_id` keyword argument.
 
 If `set_device_trust()` fails after login, check `manager.enabled` before you retry.
 

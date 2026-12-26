@@ -581,7 +581,7 @@ class TestTwoFactorLogin(AuthTestCase):
         [
             (None, 'email', 'emailCode', '012345'),
             (TwoFactorAuthMethod.OTP, 'otp', 'otpCode', '001234'),
-            ('backupCode', 'backupCode', 'backupCode', 'ABCD1234'),
+            ('backupCode', 'backupCode', 'backupCode', '09817263'),
         ],
     )
     def test_verify_and_exchange(
@@ -708,7 +708,7 @@ class TestTwoFactorLogin(AuthTestCase):
         assert self.manager.auth.pending_2fa is None
 
     @pytest.mark.parametrize(
-        ('code', 'method'), [('012345', 'otp'), ('ABCD1234', 'backupCode')]
+        ('code', 'method'), [('012345', 'otp'), ('09817263', 'backupCode')]
     )
     def test_trust_after_exchange_reauthenticates(self, code: str, method: str) -> None:
         """Retry trust with a fresh token and keep any replacement backup code."""
@@ -750,7 +750,7 @@ class TestTwoFactorLogin(AuthTestCase):
         self.respond(
             verified, login_success(), TOKEN_ERROR, LOGIN_RESPONSES.TWO_FACTOR_REQUIRED
         )
-        assert self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+        assert self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         with pytest.raises(VeSyncTwoFactorRequiredError) as exc:
             self.run_in_loop(self.manager.set_device_trust, True)
         assert self.paths() == [AUTH_PATH, VERIFY_PATH, LOGIN_PATH, TRUST_PATH, AUTH_PATH]
@@ -888,13 +888,13 @@ class TestTwoFactorLogin(AuthTestCase):
             verified = copy.deepcopy(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS)
             verified['result']['newBackupCode'] = TestDefaults.new_backup_code
             self.respond(verified, login_success())
-            self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+            self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         finally:
             self.manager.redact = False
         assert 'authBy2fa' in self.caplog.text
         for secret in (
             TestDefaults.challenge_token,
-            'ABCD1234',
+            '09817263',
             TestDefaults.new_backup_code,
         ):
             assert secret not in self.caplog.text
@@ -906,7 +906,7 @@ class TestTwoFactorLogin(AuthTestCase):
         verified = copy.deepcopy(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS)
         verified['result']['newBackupCode'] = TestDefaults.new_backup_code
         self.respond(verified, login_success())
-        self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+        self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         assert self.manager.auth.new_backup_code == TestDefaults.new_backup_code
         if clear:
             self.manager.auth.clear_credentials()
@@ -937,7 +937,7 @@ class TestTwoFactorLogin(AuthTestCase):
         verified['result']['newBackupCode'] = TestDefaults.new_backup_code
         self.respond(verified)
         with pytest.raises(VeSyncAPIResponseError):
-            self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+            self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         assert LOGIN_PATH not in self.paths()
         assert self.manager.auth.pending_2fa is None
         assert self.manager.auth.new_backup_code == TestDefaults.new_backup_code
@@ -1067,7 +1067,7 @@ class TestTwoFactorLogin(AuthTestCase):
 
         self.session.request.side_effect = serve
         with pytest.raises(VeSyncLoginError, match='credentials changed'):
-            self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+            self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         with pytest.raises(VeSyncLoginError, match='Not logged in'):
             self.run_in_loop(self.manager.set_device_trust, True)
         assert self.paths() == [AUTH_PATH, VERIFY_PATH, LOGIN_PATH]
@@ -1100,7 +1100,7 @@ class TestTwoFactorLogin(AuthTestCase):
         verified['result']['newBackupCode'] = TestDefaults.new_backup_code
         self.respond(verified, body)
         with pytest.raises(error):
-            self.run_in_loop(self.manager.complete_2fa_login, 'ABCD1234', 'backupCode')
+            self.run_in_loop(self.manager.complete_2fa_login, '09817263', 'backupCode')
         assert self.paths() == [AUTH_PATH, VERIFY_PATH, LOGIN_PATH]
         assert self.manager.auth.pending_2fa is None
         assert self.manager.auth.new_backup_code == TestDefaults.new_backup_code
@@ -1136,11 +1136,11 @@ class TestTwoFactorLogin(AuthTestCase):
         [
             ('otp', 'otpCode', ' 012 345 ', '012345'),
             ('email', 'emailCode', '012\u00a0345', '012345'),
-            ('backupCode', 'backupCode', ' ABCD 1234 ', 'ABCD 1234'),
+            ('backupCode', 'backupCode', ' 0981 7263 ', '09817263'),
         ],
     )
     def test_spaces_in_code(self, method: str, key: str, code: str, sent: str) -> None:
-        """Numeric codes lose their grouping spaces; backup codes are only trimmed."""
+        """Every method's code is sent without its grouping spaces."""
         self.start_challenge()
         self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
         assert self.run_in_loop(self.manager.complete_2fa_login, code, method)
