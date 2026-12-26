@@ -427,9 +427,11 @@ class VeSync:  # pylint: disable=function-redefined
             return success
 
     async def _run_login_unlocked(self, *, reauthenticate: bool) -> bool:
-        """Keep polling in sync with password login while holding the re-login lock."""
-        if self._reauth_stop_reason == ErrorTypes.TWO_FACTOR_REQUIRED:
-            self._reauth_stop_reason = None
+        """Keep polling in sync with password login while holding the re-login lock.
+
+        An earlier stop reason stays until a login succeeds, so `update()` keeps
+        raising after a failed login instead of returning without an update.
+        """
         try:
             # pylint: disable=protected-access
             if reauthenticate:
@@ -441,7 +443,7 @@ class VeSync:  # pylint: disable=function-redefined
             raise
         except VeSyncInvalidCredentialsError:
             self.enabled = False
-            if reauthenticate:
+            if reauthenticate or self._reauth_stopped:
                 self._reauth_stop_reason = ErrorTypes.AUTHENTICATION
             raise
 
@@ -471,6 +473,7 @@ class VeSync:  # pylint: disable=function-redefined
 
         Args:
             code: Verification code as a string, including any leading zeros.
+                Spaces in an authenticator or email code are removed.
             method: One of the challenge methods. Defaults to the first one.
 
         Returns:
@@ -478,7 +481,8 @@ class VeSync:  # pylint: disable=function-redefined
 
         Raises:
             VeSyncTwoFactorError: If VeSync reports a known 2FA or challenge token error.
-            VeSyncLoginError: If no challenge is pending or the input is invalid.
+            VeSyncLoginError: If no challenge is pending, the input is invalid or
+                VeSync rejects the token exchange.
             VeSyncAPIResponseError: If the API response is invalid.
             VeSyncAPIStatusCodeError: If the HTTP status is not 200.
             VeSyncRateLimitError: If the API rate limit is reached.
@@ -487,12 +491,9 @@ class VeSync:  # pylint: disable=function-redefined
         """
         async with self._reauth_lock:
             # pylint: disable=protected-access
-            success = await self._auth._complete_2fa_login_unlocked(  # noqa: SLF001
+            return await self._auth._complete_2fa_login_unlocked(  # noqa: SLF001
                 code, method
             )
-            if success:
-                self._sync_authenticated()
-            return success
 
     async def set_device_trust(
         self, trusted: bool = True, *, device_id: str | None = None

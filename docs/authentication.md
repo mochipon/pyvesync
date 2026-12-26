@@ -65,6 +65,8 @@ Choose a method from `exc.methods`. For `method`, pass a `TwoFactorAuthMethod` m
 - `TwoFactorAuthMethod.EMAIL` or `'email'`
 - `TwoFactorAuthMethod.BACKUP_CODE` or `'backupCode'`
 
+Spaces inside an authenticator or email code, such as `123 456`, are removed. A backup code is only trimmed at the ends.
+
 If you omit `method`, pyvesync uses the first method in `exc.methods`. Request an email code only for `'email'`. A successful request can return `None`.
 
 When VeSync reports a known two-factor or challenge token error, `send_2fa_email_code()` and `complete_2fa_login()` raise [`VeSyncTwoFactorError`][pyvesync.utils.errors.VeSyncTwoFactorError]. The `.reason` attribute holds a [`TwoFactorErrorReason`][pyvesync.utils.errors.TwoFactorErrorReason] from `pyvesync.utils.errors`, and `.code` preserves the original API error code.
@@ -77,13 +79,15 @@ When VeSync reports a known two-factor or challenge token error, `send_2fa_email
 
 After you use a backup code, save the replacement from `manager.auth.new_backup_code` securely, even if token exchange or device trust fails. VeSync has already consumed the old code. Automatic re-authentication preserves the replacement, but the credentials file excludes it. Save it before you start another login, complete another challenge, or clear or replace credentials.
 
-Automatic re-authentication can also raise `VeSyncTwoFactorRequiredError`. The manager sets `enabled` to `False` and pauses automatic login. Complete the challenge on that manager, then retry the interrupted operation.
+Automatic re-authentication can also raise `VeSyncTwoFactorRequiredError`. The manager sets `enabled` to `False` and pauses automatic login. Complete the challenge on that manager, then retry the interrupted operation. If you call `login()` instead and it fails, `update()` keeps raising a `VeSyncLoginError` until a login succeeds.
 
 Completing a challenge leaves device trust unchanged. After `complete_2fa_login()` succeeds, you can trust this terminal for future password logins or revoke its trust.
 
 ```python
 await manager.set_device_trust(True)
 ```
+
+Trust belongs to `TERMINAL_ID`, which is built from the machine's MAC address and hostname. It survives a restart, but if either one changes, for example in a recreated container, VeSync can ask for a second factor again.
 
 To revoke trust, call `await manager.set_device_trust(False)`. By default, `set_device_trust()` uses this terminal's `pyvesync.const.TERMINAL_ID`. To change trust for another login device, pass its ID as the `device_id` keyword argument.
 

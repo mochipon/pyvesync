@@ -242,21 +242,18 @@ class VeSyncAuth:
         """
         # pylint: disable=protected-access
         async with self.manager._reauth_lock:  # noqa: SLF001
-            success = await self.manager._run_login_unlocked(  # noqa: SLF001
+            return await self.manager._run_login_unlocked(  # noqa: SLF001
                 reauthenticate=True
             )
-            if success:
-                self._sync_manager(authenticated=True)
-            return success
 
     async def _reauthenticate_unlocked(self) -> bool:
         """Run re-authentication while the caller holds `manager._reauth_lock`."""
         had_saved_credentials = self.credentials_saved
         success = await self._login_unlocked(clear_backup_code=False)
+        # Before saving, so a login cancelled during the save stays usable.
+        self._sync_manager(authenticated=True)
         if had_saved_credentials:
-            generation = self._auth_generation
-            await self.save_credentials_to_file(self._token_file_path)
-            self._ensure_auth_generation(generation)
+            await self._save_renewed_credentials()
         logger.debug(
             'Re-authentication successful for user: %s',
             LibraryLogger.redact_value(self._username),
@@ -360,20 +357,35 @@ class VeSyncAuth:
         except (orjson.JSONEncodeError, OSError) as exc:
             logger.warning('Failed to save credentials to file: %s', exc)
 
-    def clear_credentials(self) -> None:
-        """Clear all stored credentials."""
-        self._token = None
-        self._account_id = None
-        self._reset_login_state()
-        self._sync_manager(authenticated=False)
+    async def _save_renewed_credentials(self) -> None:
+        """Save a new login to the token file, unless it is cleared meanwhile.
 
-        # Remove token file if it exists
+        Raises:
+            VeSyncLoginError: If credentials were replaced or cleared during the
+                save. If they were cleared, the file is deleted again.
+        """
+        generation = self._auth_generation
+        await self.save_credentials_to_file(self._token_file_path)
+        if not self.is_authenticated:
+            self._delete_token_file()
+        self._ensure_auth_generation(generation)
+
+    def _delete_token_file(self) -> None:
+        """Delete the token file if it exists."""
         if self._token_file_path and self._token_file_path.exists():
             try:
                 self._token_file_path.unlink()
                 logger.debug('Token file deleted: %s', self._token_file_path)
             except OSError as exc:
                 logger.warning('Failed to delete token file: %s', exc)
+
+    def clear_credentials(self) -> None:
+        """Clear all stored credentials."""
+        self._token = None
+        self._account_id = None
+        self._reset_login_state()
+        self._sync_manager(authenticated=False)
+        self._delete_token_file()
 
     async def login(self) -> bool:
         """Log into VeSync server using the username and password.
@@ -494,14 +506,16 @@ class VeSyncAuth:
         """Verify a second factor and exchange the authorization code for a token.
 
         Args:
-            code: Verification code, including any leading zeros.
+            code: Verification code, including any leading zeros. Spaces in an
+                authenticator or email code are removed.
             method: An offered method. Defaults to the first one VeSync returned.
 
         Returns:
             True if login succeeds.
 
         Raises:
-            VeSyncLoginError: If no challenge is pending or the input is invalid.
+            VeSyncLoginError: If no challenge is pending, the input is invalid or
+                VeSync rejects the token exchange.
             VeSyncTwoFactorError: If VeSync reports a known 2FA or challenge token error.
             VeSyncAPIResponseError: If the response is malformed.
             VeSyncAPIStatusCodeError: If the HTTP status is not 200.
@@ -526,6 +540,9 @@ class VeSyncAuth:
         generation = self._auth_generation
         self._new_backup_code = None
         selected = TwoFactorAuthMethod(method)
+        if selected in (TwoFactorAuthMethod.OTP, TwoFactorAuthMethod.EMAIL):
+            # Authenticator apps show the code in groups, such as `123 456`.
+            code = ''.join(code.split())
         request = RequestAuthBy2faModel(
             bizToken=challenge.biz_token,
             mfaMethod=selected,
@@ -542,9 +559,10 @@ class VeSyncAuth:
             self._ensure_auth_generation(generation)
             self._country_code, self._current_region = country, region
             raise VeSyncAPIResponseError('Invalid login response format') from exc
+        # Before saving, so a login cancelled during the save stays usable.
+        self._sync_manager(authenticated=True)
         if had_saved_credentials:
-            await self.save_credentials_to_file(self._token_file_path)
-            self._ensure_auth_generation(generation)
+            await self._save_renewed_credentials()
         logger.debug(
             'Two-factor login successful for user: %s',
             LibraryLogger.redact_value(self._username),
@@ -712,28 +730,12 @@ class VeSyncAuth:
         if resp_dict is None:
             raise VeSyncAPIResponseError('Error receiving response to login request')
 
-        try:
-            response_model = ResponseLoginModel.from_dict(resp_dict)
-
-            if not isinstance(response_model.result, RespLoginTokenResultModel):
-                raise VeSyncAPIResponseError('Invalid login response format')
-
-            if response_model.code != 0:
-                error_info = ErrorCodes.get_error_info(resp_dict.get('code'))
-
-                # Handle cross region error by retrying with new region
-                if error_info.error_type == ErrorTypes.CROSS_REGION:
-                    result = response_model.result
-                    self._country_code = result.countryCode
-                    self._current_region = result.currentRegion
-                    logger.debug(
-                        'Cross-region error, retrying with country: %s',
-                        self._country_code,
-                    )
-                    return await self._exchange_authorization_code(
-                        auth_code, region_change_token=result.bizToken
-                    )
-
+        # An error response can have no result, so check it before parsing. Only a
+        # cross-region error needs the result.
+        code = resp_dict.get('code')
+        if code is not None and code != 0:
+            error_info = ErrorCodes.get_error_info(code)
+            if error_info.error_type != ErrorTypes.CROSS_REGION:
                 resp_message = resp_dict.get('msg')
                 if resp_message is not None:
                     error_info.message = f'{error_info.message} ({resp_message})'
@@ -744,6 +746,25 @@ class VeSyncAuth:
                 if error_info.error_type == ErrorTypes.SERVER_ERROR:
                     raise VeSyncServerError(msg)
                 raise VeSyncLoginError(msg)
+
+        try:
+            response_model = ResponseLoginModel.from_dict(resp_dict)
+
+            if not isinstance(response_model.result, RespLoginTokenResultModel):
+                raise VeSyncAPIResponseError('Invalid login response format')
+
+            # Handle cross region error by retrying with new region
+            if response_model.code != 0:
+                result = response_model.result
+                self._country_code = result.countryCode
+                self._current_region = result.currentRegion
+                logger.debug(
+                    'Cross-region error, retrying with country: %s',
+                    self._country_code,
+                )
+                return await self._exchange_authorization_code(
+                    auth_code, region_change_token=result.bizToken
+                )
 
             result = response_model.result
             self._token = result.token

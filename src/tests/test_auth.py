@@ -12,6 +12,7 @@ requests that were sent, so the real `async_call_api()` runs in between.
 import asyncio
 import copy
 import logging
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -200,6 +201,29 @@ class AuthTestCase(TestApiFunc):
             if record.levelno == logging.INFO
             and record.getMessage().startswith('Re-login failed')
         ]
+
+
+def held_token_file(
+    case: AuthTestCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, threading.Event, threading.Event]:
+    """Load credentials from a file, then hold later writes until released.
+
+    Returns the file, an event set when a write starts and the event that
+    releases it.
+    """
+    token_file = tmp_path / '.vesync_auth'
+    case.run_in_loop(case.manager.save_credentials, token_file)
+    assert case.run_in_loop(case.manager.load_credentials_from_file, token_file)
+    started, release = threading.Event(), threading.Event()
+    write_text = Path.write_text
+
+    def held_write(path: Path, *args, **kwargs) -> int:
+        started.set()
+        assert release.wait(5)
+        return write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'write_text', held_write)
+    return token_file, started, release
 
 
 # ---------------------------------------------------------------------------
@@ -939,36 +963,45 @@ class TestTwoFactorLogin(AuthTestCase):
         assert self.paths()[-2:] == [DEVICES_PATH, DEVICE_PATH]
 
     @pytest.mark.parametrize(
-        ('body', 'expected_login'),
+        ('body', 'expected_login', 'expected_update'),
         [
-            ({'code': -11201000, 'msg': 'wrong password'}, VeSyncInvalidCredentialsError),
-            (None, VeSyncAPIResponseError),
+            (
+                {'code': -11201000, 'msg': 'wrong password'},
+                VeSyncInvalidCredentialsError,
+                VeSyncInvalidCredentialsError,
+            ),
+            (None, VeSyncAPIResponseError, VeSyncLoginError),
+            (call_json.response_body(-11102000), VeSyncServerError, VeSyncLoginError),
         ],
-        ids=['bad password', 'invalid response'],
+        ids=['bad password', 'invalid response', 'server error'],
     )
-    def test_failed_fresh_login_updates_stop_reason(
+    def test_failed_fresh_login_keeps_update_raising(
         self,
         body: dict | None,
         expected_login: type[Exception],
+        expected_update: type[Exception],
     ) -> None:
-        """A failed explicit login clears the challenge and allows later re-login."""
+        """After a challenge, a failed login() must not make update() a silent no-op."""
         self.start_challenge()
         self.respond(body)
         with pytest.raises(expected_login):
             self.run_in_loop(self.manager.login)
         assert self.manager.auth.pending_2fa is None
         assert self.manager.enabled is False
-        self.run_in_loop(self.manager.update)
+        with pytest.raises(VeSyncLoginError) as exc:
+            self.run_in_loop(self.manager.update)
+        assert type(exc.value) is expected_update
         assert self.paths() == [AUTH_PATH, AUTH_PATH]
 
         self.respond(
-            TOKEN_ERROR,
             LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS,
             login_success(),
             call_json.DeviceList.device_list_response('Core300S'),
+            SUCCESS,
         )
-        assert self.run_in_loop(self.manager.get_devices)
-        assert self.paths()[-4:] == [DEVICES_PATH, AUTH_PATH, LOGIN_PATH, DEVICES_PATH]
+        assert self.run_in_loop(self.manager.login)
+        self.run_in_loop(self.manager.update)
+        assert self.paths()[-2:] == [DEVICES_PATH, DEVICE_PATH]
 
     def test_set_and_load_credentials_clear_challenge(self, tmp_path: Path) -> None:
         """Replacing credentials clears any pending challenge and resumes update()."""
@@ -1078,6 +1111,104 @@ class TestTwoFactorLogin(AuthTestCase):
 
         self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
         assert self.run_in_loop(self.manager.login)
+
+    @pytest.mark.parametrize('two_factor', [True, False])
+    def test_exchange_error_without_result_reports_the_api_error(
+        self, two_factor: bool
+    ) -> None:
+        """An error reply with a null result keeps the API's message."""
+        body = {
+            **call_json.response_body(UNKNOWN_ERROR_CODE, 'exchange refused'),
+            'result': None,
+        }
+        if two_factor:
+            self.start_challenge()
+            self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, body)
+            call = (self.manager.complete_2fa_login, '012345', 'otp')
+        else:
+            self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, body)
+            call = (self.manager.login,)
+        with pytest.raises(VeSyncLoginError, match=r'^Login failed - .*exchange refused'):
+            self.run_in_loop(*call)
+
+    @pytest.mark.parametrize(
+        ('method', 'key', 'code', 'sent'),
+        [
+            ('otp', 'otpCode', ' 012 345 ', '012345'),
+            ('email', 'emailCode', '012\u00a0345', '012345'),
+            ('backupCode', 'backupCode', ' ABCD 1234 ', 'ABCD 1234'),
+        ],
+    )
+    def test_spaces_in_code(self, method: str, key: str, code: str, sent: str) -> None:
+        """Numeric codes lose their grouping spaces; backup codes are only trimmed."""
+        self.start_challenge()
+        self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        assert self.run_in_loop(self.manager.complete_2fa_login, code, method)
+        assert self.requests[-2]['json'][key] == sent
+
+    @pytest.mark.parametrize('two_factor', [True, False])
+    def test_cancel_during_save_keeps_the_login(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, two_factor: bool
+    ) -> None:
+        """A login cancelled while the token file is written stays usable."""
+        _, started, release = held_token_file(self, tmp_path, monkeypatch)
+        self.start_challenge()
+        if two_factor:
+            self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        else:
+            self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+
+        async def cancel_login() -> None:
+            login = asyncio.create_task(
+                self.manager.complete_2fa_login('012345', 'otp')
+                if two_factor
+                else self.manager.auth.reauthenticate()
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                login.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await login
+            finally:
+                release.set()
+
+        self.run_in_loop(cancel_login)
+        assert self.manager.token == NEW_TOKEN
+        assert self.manager.enabled is True
+        self.respond(call_json.DeviceList.device_list_response('Core300S'), SUCCESS)
+        self.run_in_loop(self.manager.update)
+        assert self.paths()[-2:] == [DEVICES_PATH, DEVICE_PATH]
+
+    @pytest.mark.parametrize('two_factor', [True, False])
+    def test_logout_during_save_leaves_no_token_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, two_factor: bool
+    ) -> None:
+        """Credentials cleared while the token file is written stay off the disk."""
+        token_file, started, release = held_token_file(self, tmp_path, monkeypatch)
+        if two_factor:
+            self.start_challenge()
+            self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, login_success())
+        else:
+            self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+
+        async def log_out() -> None:
+            login = asyncio.create_task(
+                self.manager.complete_2fa_login('012345', 'otp')
+                if two_factor
+                else self.manager.auth.reauthenticate()
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                self.manager.auth.clear_credentials()
+            finally:
+                release.set()
+            with pytest.raises(VeSyncLoginError, match='credentials changed'):
+                await login
+
+        self.run_in_loop(log_out)
+        assert not token_file.exists()
+        assert self.manager.enabled is False
+        assert self.manager.auth.is_authenticated is False
 
     @pytest.mark.parametrize('result', [None, {}])
     def test_send_email_accepts_empty_or_null_result(self, result: dict | None) -> None:
@@ -1281,16 +1412,16 @@ class TestReauthenticate(AuthTestCase):
             self.run_in_loop(self.manager.update)
 
     def test_direct_reauthenticate_retires_previous_challenge(self) -> None:
-        """A failed retry clears the previous challenge and its stop reason."""
+        """A failed retry clears the previous challenge, and update() still raises."""
         self.respond(LOGIN_RESPONSES.TWO_FACTOR_REQUIRED, None)
         with pytest.raises(VeSyncTwoFactorRequiredError):
             self.run_in_loop(self.manager.login)
         with pytest.raises(VeSyncAPIResponseError):
             self.run_in_loop(self.manager.auth.reauthenticate)
         assert self.manager.auth.pending_2fa is None
-        assert self.manager._reauth_stop_reason is None
         assert not self.manager.enabled
-        self.run_in_loop(self.manager.update)
+        with pytest.raises(VeSyncLoginError, match='challenge ended'):
+            self.run_in_loop(self.manager.update)
 
 
 # ---------------------------------------------------------------------------

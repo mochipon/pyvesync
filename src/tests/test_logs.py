@@ -58,6 +58,13 @@ def test_api_printer_redacts_key(redact_on, key):
     assert orjson.loads(output)[key] == REDACTED
 
 
+@pytest.mark.parametrize('value', ['ABCD 1234', 'AB"CD 1234', 'AB\\'])
+def test_api_printer_redacts_whole_value(redact_on, value):
+    """Spaces, quotes and backslashes don't end the redaction early."""
+    output = LibraryLogger.api_printer({'backupCode': value, 'method': 'authBy2fa'})
+    assert orjson.loads(output) == {'backupCode': REDACTED, 'method': 'authBy2fa'}
+
+
 def test_api_printer_keeps_values_when_redact_off(redact_off):
     """Values are printed unchanged when redaction is disabled."""
     output = LibraryLogger.api_printer(SENSITIVE_BODY)

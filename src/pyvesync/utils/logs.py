@@ -142,7 +142,7 @@ class LibraryLogger:
             stringvalue = re.sub(
                 (
                     r'(?i)'
-                    r'((?<=token":\s")|'
+                    r'(?:(?<=token":\s")|'
                     r'(?<=bizToken":\s")|'
                     r'(?<=password":\s")|'
                     r'(?<=email":\s")|'
@@ -160,8 +160,10 @@ class LibraryLogger:
                     r'(?<=cid":\s")|'
                     r'(?<=deviceId":\s")|'
                     r'(?<=terminalId":\s")|'
-                    r'(?<=nickName":\s")|'
-                    r'(?<=token\s)|'
+                    r'(?<=nickName":\s"))'
+                    # A JSON value ends at its closing quote.
+                    r'(?:[^"\\]|\\.)+'
+                    r'|(?:(?<=token\s)|'
                     r'(?<=authorizeCode\s)|'
                     r'(?<=account_id\s))'
                     r'[^"\s]+'
