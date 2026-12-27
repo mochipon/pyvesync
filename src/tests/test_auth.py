@@ -404,6 +404,64 @@ class TestLogin(AuthTestCase):
         with pytest.raises(VeSyncLoginError, match='No valid authentication'):
             self.run_in_loop(manager.auth.login)
 
+    def login_countries(self) -> list[tuple[str, str]]:
+        """Host and country of each login request sent so far."""
+        return [(r['host'], r['json']['userCountryCode']) for r in self.requests]
+
+    @pytest.mark.parametrize(
+        'source', ['constructor', 'setter', 'set_credentials', 'file']
+    )
+    def test_login_sends_the_current_country(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        """Both login requests send the account's country, however it was set."""
+        auth = self.manager.auth
+        if source == 'constructor':
+            self.manager = VeSync(
+                TestDefaults.email, TestDefaults.password, country_code='de'
+            )
+        elif source == 'setter':
+            auth.country_code = 'de'
+        elif source == 'set_credentials':
+            auth.set_credentials(OLD_TOKEN, TestDefaults.account_id, 'de', 'EU')
+        else:
+            path = tmp_path / 'token.json'
+            path.write_bytes(
+                orjson.dumps(
+                    {
+                        'token': OLD_TOKEN,
+                        'account_id': TestDefaults.account_id,
+                        'country_code': 'DE',
+                        'current_region': 'EU',
+                    }
+                )
+            )
+            assert self.run_in_loop(auth.load_credentials_from_file, path)
+        self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
+        assert self.run_in_loop(self.manager.login)
+        assert [country for _, country in self.login_countries()] == ['DE', 'DE']
+
+    def test_next_login_sends_the_country_from_the_response(self) -> None:
+        """A country returned by a login response is sent from the next request on."""
+        german = login_success()
+        german['result']['countryCode'] = 'DE'
+        austrian = login_success()
+        austrian['result']['countryCode'] = 'AT'
+        auth_code = LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS
+        self.respond(auth_code, cross_region(), german, auth_code, austrian)
+        assert self.run_in_loop(self.manager.login)
+        assert self.run_in_loop(self.manager.login)
+        assert self.login_countries() == [
+            (US_HOST, 'US'),
+            (US_HOST, 'US'),
+            (EU_HOST, 'DE'),
+            (EU_HOST, 'DE'),
+            (EU_HOST, 'DE'),
+        ]
+        self.respond(auth_code, austrian)
+        assert self.run_in_loop(self.manager.auth.reauthenticate)
+        assert self.login_countries()[-2:] == [(EU_HOST, 'AT')] * 2
+
     @pytest.mark.parametrize(
         ('responses', 'error', 'match'),
         [
@@ -596,7 +654,7 @@ class TestTwoFactorLogin(AuthTestCase):
             TestDefaults.email, TestDefaults.password, country_code='DE'
         )
         self.start_challenge()
-        assert self.requests[0]['json']['userCountryCode'] == TestDefaults.country_code
+        assert self.requests[0]['json']['userCountryCode'] == 'DE'
         context = {
             'acceptLanguage': 'en',
             'accountID': '',
@@ -1111,6 +1169,27 @@ class TestTwoFactorLogin(AuthTestCase):
 
         self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, login_success())
         assert self.run_in_loop(self.manager.login)
+
+    @pytest.mark.parametrize('two_factor', [True, False])
+    def test_expired_authorization_code(self, two_factor: bool) -> None:
+        """An expired authorization code is named and doesn't reject the password."""
+        expired = {
+            **call_json.response_body(-11265129, 'login temporary auth code expired'),
+            'result': None,
+        }
+        if two_factor:
+            self.start_challenge()
+            self.respond(LOGIN_RESPONSES.TWO_FACTOR_SUCCESS, expired)
+            call = (self.manager.complete_2fa_login, '012345', 'otp')
+        else:
+            self.respond(LOGIN_RESPONSES.GET_TOKEN_RESPONSE_SUCCESS, expired)
+            call = (self.manager.login,)
+        with pytest.raises(
+            VeSyncLoginError, match='^Login failed - Login authorization code expired'
+        ) as exc:
+            self.run_in_loop(*call)
+        assert not isinstance(exc.value, VeSyncInvalidCredentialsError)
+        assert self.paths()[-1] == LOGIN_PATH
 
     @pytest.mark.parametrize('two_factor', [True, False])
     def test_exchange_error_without_result_reports_the_api_error(

@@ -442,6 +442,7 @@ class VeSyncAuth:
                 email=self._username,
                 method=AUTH_METHOD_CREDENTIALS,
                 password=self._password,
+                userCountryCode=self._country_code,
             )
             auth_code = await self._get_authorization_code(request)
             await self._exchange_authorization_code(auth_code)

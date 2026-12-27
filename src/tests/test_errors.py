@@ -97,6 +97,8 @@ def test_known_code_matches_on_thousand():
 @pytest.mark.parametrize(
     ('code', 'error_type', 'name'),
     [
+        (-11265000, ErrorTypes.REQUEST_ERROR, 'LOGIN_AUTH_CODE_EXPIRED'),
+        (-11265129, ErrorTypes.REQUEST_ERROR, 'LOGIN_AUTH_CODE_EXPIRED'),
         (-11257129, ErrorTypes.TWO_FACTOR_REQUIRED, 'REQUIRES_2FA_AUTHENTICATION'),
         (-11231000, ErrorTypes.TWO_FACTOR_ERROR, 'TFA_VERIFICATION_CODE_NOT_MATCH'),
         (-11256000, ErrorTypes.TWO_FACTOR_ERROR, 'TFA_AUTHENTICATION_TOO_FREQUENT'),

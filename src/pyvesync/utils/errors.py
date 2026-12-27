@@ -208,6 +208,11 @@ class ErrorCodes:
                 ErrorTypes.TWO_FACTOR_ERROR,
                 'Sending verification codes is restricted',
             ),
+            '-11265000': ResponseInfo(
+                'LOGIN_AUTH_CODE_EXPIRED',
+                ErrorTypes.REQUEST_ERROR,
+                'Login authorization code expired',
+            ),
             '-11252000': ResponseInfo(
                 'BIZ_TOKEN_EXPIRED', ErrorTypes.BIZ_TOKEN_ERROR, 'Challenge token expired'
             ),
